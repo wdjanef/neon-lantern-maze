@@ -2,75 +2,208 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Lanterndeep — first-person horror maze</title>
+<meta name="viewport"
+  content="width=device-width, initial-scale=1, maximum-scale=1,
+    user-scalable=no">
+<title>Lanterndeep — a jiangshi horror maze</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #04050d; display: grid; place-items: center; overflow: hidden; }
-  #wrap { position: relative; width: min(100vw, 160vh); aspect-ratio: 8 / 5; font-family: Georgia, serif; }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  #hud { pointer-events: none; }
-  #gear {
-    position: absolute; right: 14px; bottom: 14px; z-index: 5;
-    background: rgba(8,10,26,.82); color: #ffe9a8; border: 1px solid #6e4a2f;
-    border-radius: 9px; padding: 7px 13px; font: bold 14px Verdana; cursor: pointer;
+  /* The page is a black room; the game canvas is the only light. */
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #030405;
+    overflow: hidden;
+    font-family: Georgia, 'Times New Roman', serif;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
   }
-  #gear:hover { background: rgba(24,30,64,.92); }
+  #wrap {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background:
+      radial-gradient(ellipse at 50% 42%, #0a0d0c 0%, #030405 70%);
+  }
+  canvas {
+    display: block;
+    max-width: 100vw;
+    max-height: 100vh;
+    width: auto;
+    height: auto;
+  }
+  #game {
+    background: #05070a;
+    box-shadow: 0 0 90px rgba(0, 0, 0, 0.95);
+  }
+  /* HUD is a second canvas stacked exactly over the 3D view;
+     it never eats clicks meant for the game. */
+  #hud {
+    position: absolute;
+    pointer-events: none;
+  }
+  #gear {
+    position: fixed;
+    top: 14px;
+    right: 16px;
+    z-index: 30;
+    padding: 8px 14px;
+    background: rgba(12, 10, 8, 0.72);
+    color: #c8a75a;
+    border: 1px solid rgba(200, 167, 90, 0.45);
+    border-radius: 4px;
+    font: bold 13px Verdana, sans-serif;
+    letter-spacing: 1.5px;
+    cursor: pointer;
+  }
+  #gear:hover {
+    background: rgba(42, 28, 14, 0.85);
+    color: #f3e2b8;
+  }
+  /* Settings overlay: hidden until .open, centred panel. */
   #settings {
-    position: absolute; inset: 0; z-index: 6; display: none;
-    place-items: center; background: rgba(2,3,10,.72);
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    display: none;
+    place-items: center;
+    background: rgba(2, 3, 4, 0.78);
   }
   #settings.open { display: grid; }
   #settings .panel {
-    width: min(430px, 88%); background: rgba(10,13,32,.96);
-    border: 1px solid #6e4a2f; border-radius: 16px; padding: 24px 28px;
-    color: #e6dcc4; box-shadow: 0 24px 70px rgba(0,0,0,.7);
+    width: min(420px, 92vw);
+    max-height: 92vh;
+    overflow-y: auto;
+    padding: 26px 30px 30px;
+    background: linear-gradient(180deg, #14100b, #0b0906);
+    border: 1px solid rgba(200, 167, 90, 0.5);
+    border-radius: 8px;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.9);
+    color: #d8cdb2;
   }
-  #settings h2 { margin: 0 0 4px; color: #ffe9a8; font-size: 28px; }
-  #settings .sub { color: #8d8471; font-size: 14px; margin-bottom: 16px; }
-  #settings label { display: block; font: bold 13px Verdana; color: #b3a888; margin: 15px 0 6px; }
-  #settings input[type=range] { width: 100%; accent-color: #c8a75a; }
-  #settings .row { display: flex; gap: 8px; }
+  #settings h2 {
+    margin: 0 0 4px;
+    color: #ffe9a8;
+    font-size: 28px;
+    letter-spacing: 1px;
+  }
+  #settings .sub {
+    color: #8d8471;
+    font-size: 14px;
+    font-style: italic;
+    margin-bottom: 16px;
+  }
+  #settings label {
+    display: block;
+    font: bold 13px Verdana, sans-serif;
+    color: #b3a888;
+    letter-spacing: 1px;
+    margin: 16px 0 7px;
+  }
+  #settings input[type=range] {
+    width: 100%;
+    accent-color: #c8a75a;
+    cursor: pointer;
+  }
+  #settings .val {
+    float: right;
+    color: #c8a75a;
+  }
+  #settings .row {
+    display: flex;
+    gap: 8px;
+  }
   #settings .row button {
-    flex: 1; padding: 9px 4px; border-radius: 9px; cursor: pointer;
-    background: #191410; color: #e6dcc4; border: 1px solid #4c3a28;
-    font: bold 13px Verdana;
+    flex: 1;
+    padding: 9px 4px;
+    background: #1a140d;
+    color: #b3a888;
+    border: 1px solid rgba(200, 167, 90, 0.35);
+    border-radius: 4px;
+    font: bold 13px Verdana, sans-serif;
+    cursor: pointer;
   }
-  #settings .row button.on { background: #4a2c14; border-color: #c8a75a; color: #f3e2b8; }
-  #settings .val { float: right; color: #c8a75a; }
+  #settings .row button:hover { color: #f3e2b8; }
+  #settings .row button.on {
+    background: #4a2c14;
+    border-color: #c8a75a;
+    color: #f3e2b8;
+  }
   #closeSettings {
-    width: 100%; margin-top: 22px; padding: 12px; border-radius: 10px; cursor: pointer;
-    background: #c8a75a; color: #241a0c; border: 0; font: bold 16px Verdana;
+    width: 100%;
+    margin-top: 24px;
+    padding: 12px;
+    background: #4a2c14;
+    color: #ffe9a8;
+    border: 1px solid #c8a75a;
+    border-radius: 4px;
+    font: bold 15px Verdana, sans-serif;
+    letter-spacing: 2px;
+    cursor: pointer;
   }
+  #closeSettings:hover { background: #5d3819; }
+  .keys {
+    margin-top: 18px;
+    color: #776f5c;
+    font-size: 13px;
+    line-height: 1.65;
+  }
+  .keys b { color: #b3a888; }
 </style>
 </head>
 <body>
 <div id="wrap">
   <canvas id="game" width="1280" height="800"></canvas>
   <canvas id="hud" width="1280" height="800"></canvas>
-  <button id="gear" title="Settings (Esc)">⚙ SETTINGS</button>
-  <div id="settings">
-    <div class="panel">
-      <h2>⚙ Settings</h2>
-      <div class="sub">Saved on this device. Esc closes.</div>
-      <label>VOLUME <span class="val" id="volVal"></span></label>
-      <input type="range" id="vol" min="0" max="100" step="1">
-      <label>MOUSE SENSITIVITY <span class="val" id="sensVal"></span></label>
-      <input type="range" id="sens" min="30" max="220" step="5">
-      <label>QUALITY</label>
-      <div class="row" id="qualityRow">
-        <button data-v="low">LOW</button><button data-v="med">MEDIUM</button><button data-v="high">HIGH</button>
-      </div>
-      <label>DIFFICULTY</label>
-      <div class="row" id="diffRow">
-        <button data-v="easy">EASY</button><button data-v="normal">NORMAL</button><button data-v="nightmare">NIGHTMARE</button>
-      </div>
-      <label>VIEW</label>
-      <div class="row" id="viewRow">
-        <button data-v="first">FIRST PERSON</button><button data-v="third">THIRD PERSON</button>
-      </div>
-      <button id="closeSettings">BACK TO THE DARK</button>
+</div>
+
+<button id="gear" title="Settings (Esc)">⚙ SETTINGS</button>
+
+<div id="settings">
+  <div class="panel">
+    <h2>Settings</h2>
+    <div class="sub">She can hear you adjusting these.</div>
+
+    <label>Volume <span class="val" id="volVal">85%</span></label>
+    <input id="vol" type="range" min="0" max="100" value="85">
+
+    <label>Mouse sensitivity
+      <span class="val" id="sensVal">100%</span></label>
+    <input id="sens" type="range" min="30" max="220" value="100">
+
+    <label>Quality</label>
+    <div class="row" id="qualityRow">
+      <button data-v="low">Low</button>
+      <button data-v="high">High</button>
+    </div>
+
+    <label>Difficulty</label>
+    <div class="row" id="diffRow">
+      <button data-v="easy">Easy</button>
+      <button data-v="normal">Normal</button>
+      <button data-v="hard">Hard</button>
+    </div>
+
+    <label>View</label>
+    <div class="row" id="viewRow">
+      <button data-v="first">First person</button>
+      <button data-v="third">Third person</button>
+    </div>
+
+    <button id="closeSettings">BACK TO THE DARK</button>
+
+    <div class="keys">
+      <b>WASD</b> move · <b>Mouse</b> look · <b>Shift</b> sprint
+      (stamina) · <b>F</b> cover lantern · <b>M</b> map ·
+      <b>V</b> view · <b>Esc</b> settings.<br>
+      Find every brass key, then reach the sealed exit.
+      Do not let her touch you.
     </div>
   </div>
 </div>
+
 <script type="module" src="src/main.js"></script>
 </body>
 </html>
