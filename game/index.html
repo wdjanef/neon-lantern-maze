@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lanterndeep — first-person horror maze</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #04050d; display: grid; place-items: center; overflow: hidden; }
+  #wrap { position: relative; width: min(100vw, 160vh); aspect-ratio: 8 / 5; font-family: Georgia, serif; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #hud { pointer-events: none; }
+  #gear {
+    position: absolute; right: 14px; bottom: 14px; z-index: 5;
+    background: rgba(8,10,26,.82); color: #ffe9a8; border: 1px solid #6e4a2f;
+    border-radius: 9px; padding: 7px 13px; font: bold 14px Verdana; cursor: pointer;
+  }
+  #gear:hover { background: rgba(24,30,64,.92); }
+  #settings {
+    position: absolute; inset: 0; z-index: 6; display: none;
+    place-items: center; background: rgba(2,3,10,.72);
+  }
+  #settings.open { display: grid; }
+  #settings .panel {
+    width: min(430px, 88%); background: rgba(10,13,32,.96);
+    border: 1px solid #6e4a2f; border-radius: 16px; padding: 24px 28px;
+    color: #e6dcc4; box-shadow: 0 24px 70px rgba(0,0,0,.7);
+  }
+  #settings h2 { margin: 0 0 4px; color: #ffe9a8; font-size: 28px; }
+  #settings .sub { color: #8d8471; font-size: 14px; margin-bottom: 16px; }
+  #settings label { display: block; font: bold 13px Verdana; color: #b3a888; margin: 15px 0 6px; }
+  #settings input[type=range] { width: 100%; accent-color: #c8a75a; }
+  #settings .row { display: flex; gap: 8px; }
+  #settings .row button {
+    flex: 1; padding: 9px 4px; border-radius: 9px; cursor: pointer;
+    background: #191410; color: #e6dcc4; border: 1px solid #4c3a28;
+    font: bold 13px Verdana;
+  }
+  #settings .row button.on { background: #4a2c14; border-color: #c8a75a; color: #f3e2b8; }
+  #settings .val { float: right; color: #c8a75a; }
+  #closeSettings {
+    width: 100%; margin-top: 22px; padding: 12px; border-radius: 10px; cursor: pointer;
+    background: #c8a75a; color: #241a0c; border: 0; font: bold 16px Verdana;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="800"></canvas>
+  <canvas id="hud" width="1280" height="800"></canvas>
+  <button id="gear" title="Settings (Esc)">⚙ SETTINGS</button>
+  <div id="settings">
+    <div class="panel">
+      <h2>⚙ Settings</h2>
+      <div class="sub">Saved on this device. Esc closes.</div>
+      <label>VOLUME <span class="val" id="volVal"></span></label>
+      <input type="range" id="vol" min="0" max="100" step="1">
+      <label>MOUSE SENSITIVITY <span class="val" id="sensVal"></span></label>
+      <input type="range" id="sens" min="30" max="220" step="5">
+      <label>QUALITY</label>
+      <div class="row" id="qualityRow">
+        <button data-v="low">LOW</button><button data-v="med">MEDIUM</button><button data-v="high">HIGH</button>
+      </div>
+      <label>DIFFICULTY</label>
+      <div class="row" id="diffRow">
+        <button data-v="easy">EASY</button><button data-v="normal">NORMAL</button><button data-v="nightmare">NIGHTMARE</button>
+      </div>
+      <label>VIEW</label>
+      <div class="row" id="viewRow">
+        <button data-v="first">FIRST PERSON</button><button data-v="third">THIRD PERSON</button>
+      </div>
+      <button id="closeSettings">BACK TO THE DARK</button>
+    </div>
+  </div>
+</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
