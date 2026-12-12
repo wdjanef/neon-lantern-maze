@@ -3188,20 +3188,107 @@ function update(dt) {
 
 // ---------- rendering ----------
 const dynBuf = gl.createBuffer();
+// ------------------------------------------------------------------
+// Drawing primitives and her many shapes.
+//
+// Everything below is immediate-mode: each call binds a program,
+// pushes a small vertex batch into the shared dynamic buffer, sets
+// its uniforms and draws. Three helpers carry the repetition —
+// submitSpriteQuad for textured quads, submitLines for line/point
+// batches — so each effect function only has to decide where its
+// quad sits, how large it is, and how strongly it shows.
+// ------------------------------------------------------------------
+
+// Fade envelope shared by floor apparitions: rise over `rise`
+// seconds, hold, then sink over the last `sink` seconds.
+function surfaceFade(age, total, rise, sink) {
+  return clamp01(age / rise) * clamp01(Math.max(0, total - age) / sink);
+}
+
+// Push one textured quad (6 vertices, position+uv interleaved)
+// through the sprite program. `corners` holds world-space points
+// paired with uvs in triangle order.
+function submitSpriteQuad(texture, corners, vp, cam, alpha, tint) {
+  const packed = new Float32Array(corners.length * 5);
+  corners.forEach(([x, y, z, u, v], i) => {
+    packed.set([x, y, z, u, v], i * 5);
+  });
+  gl.useProgram(spriteProg.prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, packed, gl.DYNAMIC_DRAW);
+  const posLoc = gl.getAttribLocation(spriteProg.prog, 'aPos');
+  const uvLoc = gl.getAttribLocation(spriteProg.prog, 'aUv');
+  gl.enableVertexAttribArray(posLoc);
+  gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 20, 0);
+  gl.enableVertexAttribArray(uvLoc);
+  gl.vertexAttribPointer(uvLoc, 2, gl.FLOAT, false, 20, 12);
+  gl.uniformMatrix4fv(spriteProg.u.uVp, false, vp);
+  gl.uniform3fv(spriteProg.u.uCam, cam);
+  gl.uniform1f(spriteProg.u.uAlpha, alpha);
+  gl.uniform3fv(spriteProg.u.uTint, tint);
+  gl.uniform3fv(spriteProg.u.uFogColor, FOG);
+  gl.uniform1f(spriteProg.u.uFogDensity, FOG_DENSITY);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.uniform1i(spriteProg.u.uTex, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, corners.length);
+}
+
+// Corner template for a quad lying flat on the wet stone. The
+// canvas top (v=0) sits at the far edge (+forward), so a footprint
+// or a face reads toes/forehead away from where it formed.
+const FLOOR_CORNERS = [
+  [-1, -1, 0, 1], [1, -1, 1, 1], [1, 1, 1, 0],
+  [-1, -1, 0, 1], [1, 1, 1, 0], [-1, 1, 0, 0],
+];
+
+// Build world corners for a floor quad centred at cell coords
+// (cx, cy), facing `yaw`, half-extents hw (across) and hl (along).
+function floorQuadCorners(cx, cy, yaw, hw, hl, y) {
+  const [wx, wz] = cellToWorld(cx, cy);
+  const fx = Math.sin(yaw), fz = Math.cos(yaw);
+  const rx = -fz, rz = fx;
+  return FLOOR_CORNERS.map(([sx, sz, u, v]) => [
+    wx + rx * hw * sx + fx * hl * sz,
+    y,
+    wz + rz * hw * sx + fz * hl * sz,
+    u, v,
+  ]);
+}
+
+// Push a batch of line segments or points through the line program.
+function submitLines(verts, vp, rgba, mode, count) {
+  gl.useProgram(lineProg.prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
+  const loc = gl.getAttribLocation(lineProg.prog, 'aPos');
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
+  gl.uniformMatrix4fv(lineProg.u.uVp, false, vp);
+  gl.uniform4fv(lineProg.u.uColor, rgba);
+  gl.drawArrays(mode, 0, count);
+}
+
+// One lit mesh: lantern point light with flicker, the exit's cold
+// glow, fog, and the corpse-flame tint the lantern takes on when
+// she is near (flameMix slides warm amber toward grave green).
 function drawLit(mesh, texture, model, vp, cam, lantern, flicker, opts = {}) {
   gl.useProgram(lit.prog);
   bindMesh(gl, lit.prog, mesh);
   gl.uniformMatrix4fv(lit.u.uMvp, false, M.mul(vp, model));
   gl.uniformMatrix4fv(lit.u.uModel, false, model);
   gl.uniform1f(lit.u.uUseTex, texture ? 1 : 0);
-  if (texture) { gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texture); gl.uniform1i(lit.u.uTex, 0); }
+  if (texture) {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform1i(lit.u.uTex, 0);
+  }
   gl.uniform3fv(lit.u.uCam, cam);
   gl.uniform3fv(lit.u.uLantern, lantern);
   gl.uniform1f(lit.u.uFlicker, flicker);
-  gl.uniform3fv(lit.u.uFlame, [
-    1.0 + (0.30 - 1.0) * flameMix,
-    0.72 + (1.0 - 0.72) * flameMix,
-    0.42 + (0.52 - 0.42) * flameMix]);
+  const warm = [1.0, 0.72, 0.42];
+  const grave = [0.30, 1.0, 0.52];
+  gl.uniform3fv(lit.u.uFlame, warm.map((w, i) => w + (grave[i] - w) * flameMix));
   const [ex, ez] = cellToWorld(exit.x + 0.5, exit.y + 0.5);
   gl.uniform3fv(lit.u.uExit, [ex, 1.4, ez]);
   gl.uniform1f(lit.u.uExitGlow, keysHeld >= keys.length ? 1 : 0.35);
@@ -3213,371 +3300,304 @@ function drawLit(mesh, texture, model, vp, cam, lantern, flicker, opts = {}) {
   gl.uniform1f(lit.u.uFogDensity, FOG_DENSITY);
   gl.drawArrays(gl.TRIANGLES, 0, mesh.count);
 }
-function drawSprite(texture, center, size, vp, cam, alpha = 1, tint = [1,1,1], opts = {}) {
+
+// A camera-facing billboard: glow sprites, eyes, coins, key halos.
+// opts can offset it sideways/up (dx, dy), stretch it (w, h) and
+// flip the texture vertically for mirrored apparitions.
+function drawSprite(texture, center, size, vp, cam, alpha = 1, tint = [1, 1, 1], opts = {}) {
   const fx = Math.sin(player.yaw), fz = Math.cos(player.yaw);
   const right = [-fz, 0, fx];
-  const [cx0, cy0, cz0] = center;
-  const cx = cx0 + right[0] * (opts.dx || 0);
-  const cy = cy0 + (opts.dy || 0);
-  const cz = cz0 + right[2] * (opts.dx || 0);
-  const hw = size * (opts.w || 1) / 2, hh = size * (opts.h || 1) / 2;
-  const verts = [], uvs = [];
-  const corner = (sx, sy, u, v) => {
-    verts.push(cx + right[0] * hw * sx, cy + hh * sy, cz + right[2] * hw * sx);
-    uvs.push(u, opts.flipY ? 1 - v : v);
-  };
-  corner(-1, -1, 0, 0); corner(1, -1, 1, 0); corner(1, 1, 1, 1);
-  corner(-1, -1, 0, 0); corner(1, 1, 1, 1); corner(-1, 1, 0, 1);
-  gl.useProgram(spriteProg.prog);
-  const bind = (name, arr, size2) => {
-    const loc = gl.getAttribLocation(spriteProg.prog, name);
-    gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, size2, gl.FLOAT, false, 0, 0);
-  };
-  // positions and uvs need separate buffers; pack interleaved instead
-  const packed = [];
-  for (let i = 0; i < 6; i++) packed.push(verts[i*3], verts[i*3+1], verts[i*3+2], uvs[i*2], uvs[i*2+1]);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(packed), gl.DYNAMIC_DRAW);
-  const lp = gl.getAttribLocation(spriteProg.prog, 'aPos');
-  const lu = gl.getAttribLocation(spriteProg.prog, 'aUv');
-  gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0);
-  gl.enableVertexAttribArray(lu); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
-  gl.uniformMatrix4fv(spriteProg.u.uVp, false, vp);
-  gl.uniform3fv(spriteProg.u.uCam, cam);
-  gl.uniform1f(spriteProg.u.uAlpha, alpha);
-  gl.uniform3fv(spriteProg.u.uTint, tint);
-  gl.uniform3fv(spriteProg.u.uFogColor, FOG);
-  gl.uniform1f(spriteProg.u.uFogDensity, FOG_DENSITY);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  gl.uniform1i(spriteProg.u.uTex, 0);
-  gl.drawArrays(gl.TRIANGLES, 0, 6);
-}
-
-// a flat quad lying on the wet floor, toes pointing along `yaw`
-function drawFloorPrint(print, vp, cam, alpha) {
-  const [cx, cz] = cellToWorld(print.x, print.y);
-  const fx = Math.sin(print.yaw), fz = Math.cos(print.yaw);
-  const rx = -fz, rz = fx;
-  const hw = 0.23, hl = 0.31, y = 0.025;
-  // canvas top (v=0) is the toes, so the front corners take v=0
-  const corners = [
-    [-1, -1, 0, 1], [1, -1, 1, 1], [1, 1, 1, 0],
-    [-1, -1, 0, 1], [1, 1, 1, 0], [-1, 1, 0, 0],
+  const cx = center[0] + right[0] * (opts.dx || 0);
+  const cy = center[1] + (opts.dy || 0);
+  const cz = center[2] + right[2] * (opts.dx || 0);
+  const hw = (size * (opts.w || 1)) / 2;
+  const hh = (size * (opts.h || 1)) / 2;
+  const corner = (sx, sy, u, v) => [
+    cx + right[0] * hw * sx,
+    cy + hh * sy,
+    cz + right[2] * hw * sx,
+    u,
+    opts.flipY ? 1 - v : v,
   ];
-  const packed = [];
-  for (const [sx, sz, u, v] of corners) {
-    packed.push(cx + rx * hw * sx + fx * hl * sz, y,
-      cz + rz * hw * sx + fz * hl * sz, u, v);
-  }
-  gl.useProgram(spriteProg.prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(packed), gl.DYNAMIC_DRAW);
-  const lp = gl.getAttribLocation(spriteProg.prog, 'aPos');
-  const lu = gl.getAttribLocation(spriteProg.prog, 'aUv');
-  gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0);
-  gl.enableVertexAttribArray(lu); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
-  gl.uniformMatrix4fv(spriteProg.u.uVp, false, vp);
-  gl.uniform3fv(spriteProg.u.uCam, cam);
-  gl.uniform1f(spriteProg.u.uAlpha, alpha);
-  gl.uniform3fv(spriteProg.u.uTint, [0.82, 0.78, 0.82]);
-  gl.uniform3fv(spriteProg.u.uFogColor, FOG);
-  gl.uniform1f(spriteProg.u.uFogDensity, FOG_DENSITY);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, tex.foot);
-  gl.uniform1i(spriteProg.u.uTex, 0);
-  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  submitSpriteQuad(texture, [
+    corner(-1, -1, 0, 0), corner(1, -1, 1, 0), corner(1, 1, 1, 1),
+    corner(-1, -1, 0, 0), corner(1, 1, 1, 1), corner(-1, 1, 0, 1),
+  ], vp, cam, alpha, tint);
 }
 
-// her face lying in a puddle on the floor: a wide flat quad, canvas
-// top away from where she formed so the face reads upside down.
-// Alpha breathes with the ripples; when she rises it flares once.
+// A wet footprint on the stone, toes pointing along its yaw. The
+// tint is cold and pale: these prints are hers, retracing yours.
+function drawFloorPrint(print, vp, cam, alpha) {
+  const corners = floorQuadCorners(print.x, print.y, print.yaw, 0.23, 0.31, 0.025);
+  submitSpriteQuad(tex.foot, corners, vp, cam, alpha, [0.82, 0.78, 0.82]);
+}
+
+// Her face lying in a puddle: a wide flat quad whose canvas top
+// points away from where she formed, so the face reads upside
+// down from the player's side. Alpha breathes with the ripples;
+// when she rises out of it the tint flares once, too bright.
 function drawPuddleFaceQuad(vp, cam) {
-  const [cx, cz] = cellToWorld(puddleFace.x, puddleFace.y);
-  const fx = Math.sin(puddleFace.yaw), fz = Math.cos(puddleFace.yaw);
-  const rx = -fz, rz = fx;
   const age = (now() - puddleFace.bornAt) / 1000;
   const total = Math.max(0.1, (puddleFace.until - puddleFace.bornAt) / 1000);
-  const surface = shotMode === 'puddle' ? 1
-    : Math.min(1, age / 1.4) * Math.min(1, Math.max(0, (total - age) / 1.6));
+  const surface = shotMode === 'puddle' ? 1 : surfaceFade(age, total, 1.4, 1.6);
   if (surface <= 0.01) return;
   const ripple = 1 + Math.sin(age * 5.2) * 0.035;
-  const hw = 1.04 * ripple, hl = 0.88 * ripple, y = 0.03;
-  const corners = [
-    [-1, -1, 0, 1], [1, -1, 1, 1], [1, 1, 1, 0],
-    [-1, -1, 0, 1], [1, 1, 1, 0], [-1, 1, 0, 0],
-  ];
-  const packed = [];
-  for (const [sx, sz, u, v] of corners) {
-    packed.push(cx + rx * hw * sx + fx * hl * sz, y,
-      cz + rz * hw * sx + fz * hl * sz, u, v);
-  }
-  gl.useProgram(spriteProg.prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(packed), gl.DYNAMIC_DRAW);
-  const lp = gl.getAttribLocation(spriteProg.prog, 'aPos');
-  const lu = gl.getAttribLocation(spriteProg.prog, 'aUv');
-  gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0);
-  gl.enableVertexAttribArray(lu); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
-  gl.uniformMatrix4fv(spriteProg.u.uVp, false, vp);
-  gl.uniform3fv(spriteProg.u.uCam, cam);
-  gl.uniform1f(spriteProg.u.uAlpha, 0.96 * surface);
+  const corners = floorQuadCorners(
+    puddleFace.x, puddleFace.y, puddleFace.yaw,
+    1.04 * ripple, 0.88 * ripple, 0.03);
   const flare = puddleFace.rose ? 1.45 : 1.12;
-  gl.uniform3fv(spriteProg.u.uTint, [flare, flare * 0.96, flare * 1.02]);
-  gl.uniform3fv(spriteProg.u.uFogColor, FOG);
-  gl.uniform1f(spriteProg.u.uFogDensity, FOG_DENSITY);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, tex.puddleFace);
-  gl.uniform1i(spriteProg.u.uTex, 0);
-  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  submitSpriteQuad(tex.puddleFace, corners, vp, cam,
+    0.96 * surface, [flare, flare * 0.96, flare * 1.02]);
 }
 
-// the empty red shoes on the wet stone, toes turned toward you.
-// A flat quad like the footprints, but larger and red enough to
-// read across a corridor; the step phase rocks the pair side to
-// side so one shoe always seems to be lifting.
+// The empty red shoes on the wet stone, toes always turned toward
+// you. The step phase rocks the pair sideways and swells it a
+// little on each lift, so one shoe always seems to be rising.
 function drawRedShoesQuad(vp, cam) {
   const yaw = Math.atan2(player.x - redShoes.x, player.y - redShoes.y);
   const sway = Math.sin(redShoes.phase) * 0.045;
-  const [cx, cz] = cellToWorld(
-    redShoes.x - Math.cos(yaw) * sway,
-    redShoes.y + Math.sin(yaw) * sway);
-  const fx = Math.sin(yaw), fz = Math.cos(yaw);
-  const rx = -fz, rz = fx;
   const age = redShoes.ageFor || 0;
   const total = Math.max(0.1, redShoes.durSec || 19.5);
-  const surface = shotMode === 'shoes' ? 1
-    : Math.min(1, age / 0.9) * Math.min(1, Math.max(0, (total - age) / 1.4));
+  const surface = shotMode === 'shoes' ? 1 : surfaceFade(age, total, 0.9, 1.4);
   if (surface <= 0.01) return;
-  const lift = redShoes.walking ? 1 + Math.abs(Math.sin(redShoes.phase)) * 0.05 : 1;
-  const hw = 0.52 * lift, hl = 0.46 * lift, y = 0.038;
-  const corners = [
-    [-1, -1, 0, 1], [1, -1, 1, 1], [1, 1, 1, 0],
-    [-1, -1, 0, 1], [1, 1, 1, 0], [-1, 1, 0, 0],
-  ];
-  const packed = [];
-  for (const [sx, sz, u, v] of corners) {
-    packed.push(cx + rx * hw * sx + fx * hl * sz, y,
-      cz + rz * hw * sx + fz * hl * sz, u, v);
-  }
-  gl.useProgram(spriteProg.prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(packed), gl.DYNAMIC_DRAW);
-  const lp = gl.getAttribLocation(spriteProg.prog, 'aPos');
-  const lu = gl.getAttribLocation(spriteProg.prog, 'aUv');
-  gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0);
-  gl.enableVertexAttribArray(lu); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
-  gl.uniformMatrix4fv(spriteProg.u.uVp, false, vp);
-  gl.uniform3fv(spriteProg.u.uCam, cam);
-  gl.uniform1f(spriteProg.u.uAlpha, 0.98 * surface);
-  gl.uniform3fv(spriteProg.u.uTint, [1.42, 0.82, 0.82]);
-  gl.uniform3fv(spriteProg.u.uFogColor, FOG);
-  gl.uniform1f(spriteProg.u.uFogDensity, FOG_DENSITY);
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, tex.shoes);
-  gl.uniform1i(spriteProg.u.uTex, 0);
-  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  const lift = redShoes.walking
+    ? 1 + Math.abs(Math.sin(redShoes.phase)) * 0.05
+    : 1;
+  const corners = floorQuadCorners(
+    redShoes.x - Math.cos(yaw) * sway,
+    redShoes.y + Math.sin(yaw) * sway,
+    yaw, 0.52 * lift, 0.46 * lift, 0.038);
+  submitSpriteQuad(tex.shoes, corners, vp, cam,
+    0.98 * surface, [1.42, 0.82, 0.82]);
 }
 
-// her invisible footsteps on the flooded stone: a flat ring quad
-// that expands and thins as it dies. The final ring is larger and
+// Her invisible footsteps on the flooded stone: flat rings that
+// expand and thin as they die. The final ring is larger and
 // redder — the water knows what is about to stand up in it.
 function drawSplashRings(vp, cam) {
   for (const r of splashRings) {
     const age = shotMode === 'splash' ? (r.age ?? 0.8) : (now() - r.bornAt) / 1000;
     const u = Math.min(1, age / 2.6);
-    const alpha = (r.final ? 0.98 : 0.9) * Math.min(1, age / 0.12) * (1 - u * u);
+    const alpha = (r.final ? 0.98 : 0.9) * clamp01(age / 0.12) * (1 - u * u);
     if (alpha <= 0.01) continue;
-    const [cx, cz] = cellToWorld(r.x, r.y);
     const half = (0.27 + u * 0.60) * (r.final ? 1.22 : 1);
-    const y = 0.032;
-    const corners = [
-      [-1, -1, 0, 1], [1, -1, 1, 1], [1, 1, 1, 0],
-      [-1, -1, 0, 1], [1, 1, 1, 0], [-1, 1, 0, 0],
-    ];
-    const packed = [];
-    for (const [sx, sz, uu, v] of corners)
-      packed.push(cx + half * sx, y, cz + half * sz, uu, v);
-    gl.useProgram(spriteProg.prog);
-    gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(packed), gl.DYNAMIC_DRAW);
-    const lp = gl.getAttribLocation(spriteProg.prog, 'aPos');
-    const lu = gl.getAttribLocation(spriteProg.prog, 'aUv');
-    gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 20, 0);
-    gl.enableVertexAttribArray(lu); gl.vertexAttribPointer(lu, 2, gl.FLOAT, false, 20, 12);
-    gl.uniformMatrix4fv(spriteProg.u.uVp, false, vp);
-    gl.uniform3fv(spriteProg.u.uCam, cam);
-    gl.uniform1f(spriteProg.u.uAlpha, alpha);
-    gl.uniform3fv(spriteProg.u.uTint,
+    const corners = floorQuadCorners(r.x, r.y, 0, half, half, 0.032);
+    submitSpriteQuad(tex.ripple, corners, vp, cam, alpha,
       r.final ? [1.38, 1.08, 1.12] : [1.28, 1.36, 1.48]);
-    gl.uniform3fv(spriteProg.u.uFogColor, FOG);
-    gl.uniform1f(spriteProg.u.uFogDensity, FOG_DENSITY);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, tex.ripple);
-    gl.uniform1i(spriteProg.u.uTex, 0);
-    gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
 }
 
-// rain: line segments falling in a box around the camera
+// Rain: short slanted segments falling in a box that follows the
+// camera. When she presses the paper the whole sky reverses and
+// the rain climbs back up (rainRise), which is worse than falling.
 const RAIN_N = 700;
 const rainDrops = Array.from({ length: RAIN_N }, () => ({
-  x: (Math.random() - 0.5) * 34, y: Math.random() * 13, z: (Math.random() - 0.5) * 34,
+  x: (Math.random() - 0.5) * 34,
+  y: Math.random() * 13,
+  z: (Math.random() - 0.5) * 34,
   v: 11 + Math.random() * 7,
 }));
+
+function respawnDrop(d, rising) {
+  d.y = rising ? Math.random() * 1.5 : 12 + Math.random() * 2;
+  d.x = (Math.random() - 0.5) * 34;
+  d.z = (Math.random() - 0.5) * 34;
+}
+
 function drawRain(vp, cam, dt) {
+  const dir = 1 - 2 * rainRise; // +1 falling, -1 climbing
   const verts = new Float32Array(RAIN_N * 6);
   for (let i = 0; i < RAIN_N; i++) {
     const d = rainDrops[i];
-    const dir = 1 - 2 * rainRise; // she presses the paper: rain rises
-    d.y -= d.v * dt * dir; d.x -= d.v * dt * 0.16 * dir;
-    if (d.y < 0) { d.y = 12 + Math.random() * 2; d.x = (Math.random() - 0.5) * 34; d.z = (Math.random() - 0.5) * 34; }
-    if (d.y > 14) { d.y = Math.random() * 1.5; d.x = (Math.random() - 0.5) * 34; d.z = (Math.random() - 0.5) * 34; }
-    const x = cam[0] + d.x, y = d.y, z = cam[2] + d.z;
-    verts.set([x, y, z, x - 0.07 * dir, y - 0.42 * dir, z], i * 6);
+    d.y -= d.v * dt * dir;
+    d.x -= d.v * dt * 0.16 * dir;
+    if (d.y < 0) respawnDrop(d, false);
+    else if (d.y > 14) respawnDrop(d, true);
+    const x = cam[0] + d.x, z = cam[2] + d.z;
+    verts.set([x, d.y, z, x - 0.07 * dir, d.y - 0.42 * dir, z], i * 6);
   }
-  gl.useProgram(lineProg.prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
-  const loc = gl.getAttribLocation(lineProg.prog, 'aPos');
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
-  gl.uniformMatrix4fv(lineProg.u.uVp, false, vp);
-  // in the hush the rain is simply not there any more
-  gl.uniform4fv(lineProg.u.uColor, [0.55, 0.68, 0.95, 0.34 * rainLevel]);
-  gl.drawArrays(gl.LINES, 0, Math.floor(RAIN_N * rainLevel) * 2);
-}
-const stars = Array.from({ length: 260 }, () => {
-  const a = Math.random() * Math.PI * 2, e = 0.18 + Math.random() * 1.2, r = 90;
-  return [Math.cos(a) * Math.cos(e) * r, Math.sin(e) * r, Math.sin(a) * Math.cos(e) * r];
-});
-function drawStars(vp, cam) {
-  const verts = new Float32Array(stars.length * 3);
-  stars.forEach((s, i) => verts.set([cam[0] + s[0], s[1], cam[2] + s[2]], i * 3));
-  gl.useProgram(lineProg.prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
-  const loc = gl.getAttribLocation(lineProg.prog, 'aPos');
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
-  gl.uniformMatrix4fv(lineProg.u.uVp, false, vp);
-  gl.uniform4fv(lineProg.u.uColor, [0.75, 0.82, 1.0, 0.8]);
-  gl.drawArrays(gl.POINTS, 0, stars.length);
+  // In the hush the rain is simply not there any more: rainLevel
+  // thins both the count and the alpha to nothing.
+  submitLines(verts, vp, [0.55, 0.68, 0.95, 0.34 * rainLevel],
+    gl.LINES, Math.floor(RAIN_N * rainLevel) * 2);
 }
 
+// A sparse star field pinned to a dome around the camera, mostly
+// for the moments lightning tears the fog open.
+const stars = Array.from({ length: 260 }, () => {
+  const a = Math.random() * Math.PI * 2;
+  const e = 0.18 + Math.random() * 1.2;
+  const r = 90;
+  return [
+    Math.cos(a) * Math.cos(e) * r,
+    Math.sin(e) * r,
+    Math.sin(a) * Math.cos(e) * r,
+  ];
+});
+
+function drawStars(vp, cam) {
+  const verts = new Float32Array(stars.length * 3);
+  stars.forEach((s, i) => {
+    verts.set([cam[0] + s[0], s[1], cam[2] + s[2]], i * 3);
+  });
+  submitLines(verts, vp, [0.75, 0.82, 1.0, 0.8], gl.POINTS, stars.length);
+}
+
+// Pose and draw her. Three stagings share this code:
+//   scare      face-filling lunge dead ahead of the camera
+//   silhouette black cut-out in a lightning flash, eyes burning
+//   normal     wherever she stands, revealed by lantern light
+// opts.crawl pitches her flat onto her belly, hauling herself
+// along the wet stone a hand at a time.
 function drawMonster(vp, cam, lantern, flicker, t, opts = {}) {
   const scaring = state === 'scare' && !opts.apparition;
-  const sil = opts.silhouette || 0; // 0..1 black cut-out strength
-  let mx, mz, faceYaw, scale = opts.scale || 1, lean = 0.12, armRaise = 0;
+  const sil = opts.silhouette || 0;
+  const scale = scaring ? 1.04 : (opts.scale || 1);
+  let mx, mz, faceYaw, lean, armRaise;
+
   if (scaring) {
-    // face-filling lunge: dead ahead, close, arms reaching for the camera
     const fx = Math.sin(player.yaw), fz = Math.cos(player.yaw);
     mx = cam[0] + fx * 1.72;
     mz = cam[2] + fz * 1.72;
     faceYaw = player.yaw + Math.PI;
-    scale = 1.04; lean = 0.16; armRaise = 1;
+    lean = 0.16;
+    armRaise = 1;
   } else {
     [mx, mz] = cellToWorld(monster.x, monster.y);
-    faceYaw = monster.face ?? Math.atan2(player.x - monster.x, player.y - monster.y);
     const pDist = Math.hypot(player.x - monster.x, player.y - monster.y);
-    if (pDist < 4) faceYaw = Math.atan2(player.x - monster.x, player.y - monster.y);
+    faceYaw = (pDist < 4 || monster.face == null)
+      ? Math.atan2(player.x - monster.x, player.y - monster.y)
+      : monster.face;
     armRaise = Math.max(monster.lunge, now() < ambushUntil ? 1 : 0);
     lean = 0.10 + armRaise * 0.35;
   }
-  // jiangshi hop: stiff little jumps when she is coming for you
+
+  // Jiangshi hop: stiff little jumps when she is coming for you,
+  // a slow sway when she is only watching.
   const hopping = monster.mode === 'chase' || now() < ambushUntil;
-  let bob = (hopping ? Math.abs(Math.sin(monster.phase * 3.1)) * 0.15
-    : Math.sin(monster.phase * 2.4) * 0.04) - (scaring ? 0.18 : 0);
-  if (opts.crawl) { // on her belly: body pitched flat, head low,
-    // arms hauling her along the wet stone a hand at a time
-    lean = 0.92; armRaise = 1;
+  let bob = hopping
+    ? Math.abs(Math.sin(monster.phase * 3.1)) * 0.15
+    : Math.sin(monster.phase * 2.4) * 0.04;
+  if (scaring) bob -= 0.18;
+  if (opts.crawl) {
+    lean = 0.92;
+    armRaise = 1;
     bob = -0.42 + Math.sin(monster.phase * 3.2) * 0.05;
   }
+
   const base = M.compose(mx, bob, mz, faceYaw, lean, Math.sin(t * 1.7) * 0.04, scale);
-  // darkness hides the body; lantern light reveals it. Eyes always burn.
-  // In a lightning flash she is the opposite: a solid black silhouette
-  // with burning eyes, readable at any corridor distance.
-  const reveal = scaring || sil > 0.05 ? 1 : Math.max(0.06, monster.revealed);
-  const partOpts = { emissive: sil > 0.05 ? 0 : opts.crawl ? 0.23 : 0.02, silhouette: sil };
-  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  drawLit(monsterParts.body, null, base, vp, cam, lantern, flicker * reveal, partOpts);
+  // Darkness hides the body; lantern light reveals it. In a flash
+  // she is the opposite: solid black, readable at any distance.
+  const reveal = (scaring || sil > 0.05) ? 1 : Math.max(0.06, monster.revealed);
+  const bodyOpts = {
+    emissive: sil > 0.05 ? 0 : (opts.crawl ? 0.23 : 0.02),
+    silhouette: sil,
+  };
+  const headOpts = {
+    emissive: sil > 0.05 ? 0
+      : scaring ? 0.30
+      : opts.crawl ? 0.24
+      : 0.05 * reveal,
+    silhouette: sil,
+  };
+
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  drawLit(monsterParts.body, null, base, vp, cam, lantern, flicker * reveal, bodyOpts);
+
   const headTilt = Math.sin(t * 0.9) * 0.16 + armRaise * 0.2;
-  const headM = M.mul(base, M.compose(0, 1.86, 0.10, Math.sin(t * 0.6) * 0.2,
-    opts.crawl ? -0.72 + headTilt * 0.4 : 0.18 + headTilt, headTilt)); // crawling, she lifts her face to you
-  drawLit(monsterParts.head, null, headM, vp, cam, lantern, flicker * reveal,
-    { emissive: sil > 0.05 ? 0 : scaring ? 0.30 : opts.crawl ? 0.24 : 0.05 * reveal, silhouette: sil });
-  // arms locked straight out ahead of her, jiangshi-stiff, barely swaying
-  const stiff = hopping || scaring || armRaise > 0.3 || sil > 0.05 ? 1 : 0.25;
+  const headPitch = opts.crawl
+    ? -0.72 + headTilt * 0.4   // crawling, she lifts her face to you
+    : 0.18 + headTilt;
+  const headM = M.mul(base,
+    M.compose(0, 1.86, 0.10, Math.sin(t * 0.6) * 0.2, headPitch, headTilt));
+  drawLit(monsterParts.head, null, headM, vp, cam, lantern, flicker * reveal, headOpts);
+
+  // Arms locked straight out ahead of her, jiangshi-stiff, barely
+  // swaying; crawling, they alternate in hauling strokes instead.
+  const stiff = (hopping || scaring || armRaise > 0.3 || sil > 0.05) ? 1 : 0.25;
   const sway = Math.sin(monster.phase * 3.1) * 0.05;
   const armPitch = opts.crawl ? -0.82 : -(0.35 + stiff * 1.05 + armRaise * 0.45);
   const stroke = opts.crawl ? Math.sin(monster.phase * 3.2) * 0.34 : sway;
   const armL = M.mul(base, M.compose(-0.34, 1.58, 0.02, 0, armPitch + stroke, 0.10));
   const armR = M.mul(base, M.compose(0.34, 1.58, 0.02, 0, armPitch - stroke, -0.10));
-  drawLit(monsterParts.armL, null, armL, vp, cam, lantern, flicker * reveal, partOpts);
-  drawLit(monsterParts.armR, null, armR, vp, cam, lantern, flicker * reveal, partOpts);
+  drawLit(monsterParts.armL, null, armL, vp, cam, lantern, flicker * reveal, bodyOpts);
+  drawLit(monsterParts.armR, null, armR, vp, cam, lantern, flicker * reveal, bodyOpts);
   gl.disable(gl.BLEND);
-  // burning eyes — visible long before the body is, and the only
-  // colour left in her when the flash turns her to silhouette
-  // her forward lean carries the head well ahead of the body axis —
-  // the eyes must ride with it or the hair swallows them
+
+  // Burning eyes, visible long before the body is and the only
+  // colour left in her when the flash turns her to silhouette.
+  // Her forward lean carries the head ahead of the body axis, so
+  // the eyes ride with the lean or the hair swallows them.
   const eyeY = 1.92 * Math.cos(lean) * scale + bob;
-  const ex = Math.cos(faceYaw) * 0.11 * scale, ez = -Math.sin(faceYaw) * 0.11 * scale;
+  const ex = Math.cos(faceYaw) * 0.11 * scale;
+  const ez = -Math.sin(faceYaw) * 0.11 * scale;
   const eyeFwd = (0.45 + Math.sin(lean) * 1.86) * scale;
-  const fwdX = Math.sin(faceYaw) * eyeFwd, fwdZ = Math.cos(faceYaw) * eyeFwd;
-  const eyeAlpha = scaring || sil > 0.05 ? 1 : 0.55 + monster.revealed * 0.45;
-  const eyeSize = (opts.crawl ? 0.15 : opts.shadow ? 0.10 : opts.watcher ? 0.12 : sil > 0.05 ? 0.17 : 0.10) * scale; // pinpoints, not cartoon lamps
-  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  drawSprite(tex.glow, [mx + fwdX - ex, eyeY, mz + fwdZ - ez], eyeSize, vp, cam, eyeAlpha, [1, 0.16, 0.10]);
-  drawSprite(tex.glow, [mx + fwdX + ex, eyeY - 0.035 * scale, mz + fwdZ + ez], eyeSize * 0.85, vp, cam, eyeAlpha, [1, 0.16, 0.10]); // one eye sits lower
+  const fwdX = Math.sin(faceYaw) * eyeFwd;
+  const fwdZ = Math.cos(faceYaw) * eyeFwd;
+  const eyeAlpha = (scaring || sil > 0.05) ? 1 : 0.55 + monster.revealed * 0.45;
+  const eyeSize = (opts.crawl ? 0.15
+    : opts.shadow ? 0.10
+    : opts.watcher ? 0.12
+    : sil > 0.05 ? 0.17
+    : 0.10) * scale; // pinpoints, not cartoon lamps
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  drawSprite(tex.glow,
+    [mx + fwdX - ex, eyeY, mz + fwdZ - ez],
+    eyeSize, vp, cam, eyeAlpha, [1, 0.16, 0.10]);
+  drawSprite(tex.glow,
+    [mx + fwdX + ex, eyeY - 0.035 * scale, mz + fwdZ + ez],
+    eyeSize * 0.85, vp, cam, eyeAlpha, [1, 0.16, 0.10]); // one eye sits lower
   gl.disable(gl.BLEND);
 }
 
-// black hair hanging across the corridor: ~120 strands in three
-// curved segments each, swaying toward the player against the rain
+// Black hair hanging across the corridor: about 120 strands in
+// three curved segments each, swaying toward the player against
+// the rain. Strand layout is seeded so the curtain is stable
+// frame to frame; only the sway moves.
 function drawHairCurtain(vp, t) {
   if (!hairCurtain || state !== 'play') return;
   const age = (now() - hairCurtain.bornAt) / 1000;
   const left = (hairCurtain.until - now()) / 1000;
-  const fade = Math.min(1, age / 1.4) * Math.min(1, Math.max(0, left) / 2.5);
+  const fade = clamp01(age / 1.4) * clamp01(Math.max(0, left) / 2.5);
   if (fade <= 0.01) return;
+
   const [cx, cz] = cellToWorld(hairCurtain.x, hairCurtain.y);
   const fx = Math.sin(hairCurtain.yaw), fz = Math.cos(hairCurtain.yaw);
   const rx = -fz, rz = fx;
-  const N = 120, SEG = 3;
-  const verts = new Float32Array(N * SEG * 6);
+  const STRANDS = 120, SEGMENTS = 3;
+  const verts = new Float32Array(STRANDS * SEGMENTS * 6);
   let o = 0;
-  for (let i = 0; i < N; i++) {
-    const r1 = Math.abs(Math.sin(hairCurtain.seed + i * 12.9898) * 43758.5453) % 1;
-    const r2 = Math.abs(Math.sin(hairCurtain.seed + i * 78.233) * 12543.21) % 1;
-    const across = (i / (N - 1) - 0.5) * 2.15 + (r1 - 0.5) * 0.09;
+
+  const seeded = (i, salt, mul) =>
+    Math.abs(Math.sin(hairCurtain.seed + i * salt) * mul) % 1;
+
+  for (let i = 0; i < STRANDS; i++) {
+    const r1 = seeded(i, 12.9898, 43758.5453);
+    const r2 = seeded(i, 78.233, 12543.21);
+    const across = (i / (STRANDS - 1) - 0.5) * 2.15 + (r1 - 0.5) * 0.09;
     const topY = 3.15 + r1 * 0.35;
     const len = 1.15 + r2 * 1.15 + (1 - Math.abs(across) / 1.1) * 0.35;
     const sway = Math.sin(t * 1.7 + i * 0.55) * 0.10;
     let px = cx + rx * across, py = topY, pz = cz + rz * across;
-    for (let s = 1; s <= SEG; s++) {
-      const f = s / SEG;
-      const nx = cx + rx * across - fx * (0.16 * f * f) + rx * sway * f;
+    for (let s = 1; s <= SEGMENTS; s++) {
+      const f = s / SEGMENTS;
+      const bow = 0.16 * f * f; // strands bow toward the player
+      const nx = cx + rx * across - fx * bow + rx * sway * f;
       const ny = topY - len * f;
-      const nz = cz + rz * across - fz * (0.16 * f * f) + rz * sway * f;
-      verts.set([px, py, pz, nx, ny, nz], o); o += 6;
+      const nz = cz + rz * across - fz * bow + rz * sway * f;
+      verts.set([px, py, pz, nx, ny, nz], o);
+      o += 6;
       px = nx; py = ny; pz = nz;
     }
   }
+
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.useProgram(lineProg.prog);
-  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuf);
-  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.DYNAMIC_DRAW);
-  const loc = gl.getAttribLocation(lineProg.prog, 'aPos');
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 3, gl.FLOAT, false, 0, 0);
-  gl.uniformMatrix4fv(lineProg.u.uVp, false, vp);
-  // near-black strands with a cold rim so the lantern can find them
-  gl.uniform4fv(lineProg.u.uColor, [0.035, 0.04, 0.07, 0.95 * fade]);
-  gl.drawArrays(gl.LINES, 0, N * SEG * 2);
+  // Near-black strands with a cold rim so the lantern can find them.
+  submitLines(verts, vp, [0.035, 0.04, 0.07, 0.95 * fade],
+    gl.LINES, STRANDS * SEGMENTS * 2);
   gl.disable(gl.BLEND);
 }
 // ---------- frame renderer (rewritten: helper-driven, same scene) ----------
