@@ -1,277 +1,487 @@
-// Tiny hand-written WebGL engine: shaders, mat4 math, procedural geometry
-// builders (box / cylinder / sphere / cone). No libraries, no assets.
+// gl.js — the tiny WebGL1 toolkit Lanterndeep is built on.
+// Everything here is hand-rolled: shader compilation with uniform
+// discovery, column-major 4x4 matrices, and a CPU geometry builder
+// that emits interleaved position/normal/colour/uv triangles.
+// No libraries, no assets, nothing fetched over the network.
 
-export function compileProgram(gl, vsSrc, fsSrc) {
-  const sh = (type, src) => {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, src); gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-    return s;
-  };
-  const p = gl.createProgram();
-  gl.attachShader(p, sh(gl.VERTEX_SHADER, vsSrc));
-  gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fsSrc));
-  gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
-  const uniforms = {};
-  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
-  for (let i = 0; i < n; i++) {
-    const info = gl.getActiveUniform(p, i);
-    uniforms[info.name] = gl.getUniformLocation(p, info.name);
+// ------------------------------------------------------------------
+// Shader programs
+// ------------------------------------------------------------------
+
+// Compile one shader stage; on failure we keep the info log in the
+// console so a broken edit is debuggable from the browser alone.
+function stage(gl, kind, source) {
+  const sh = gl.createShader(kind);
+  gl.shaderSource(sh, source);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    console.error('shader compile failed:', gl.getShaderInfoLog(sh));
+    console.error(source);
   }
-  return { prog: p, u: uniforms };
+  return sh;
 }
 
-// --- column-major mat4 ---
+// Link a vertex/fragment pair and harvest every uniform location by
+// scanning the sources, so callers write prog.u.uMvp instead of
+// repeating getUniformLocation boilerplate for each program.
+export function compileProgram(gl, vsSrc, fsSrc) {
+  const prog = gl.createProgram();
+  gl.attachShader(prog, stage(gl, gl.VERTEX_SHADER, vsSrc));
+  gl.attachShader(prog, stage(gl, gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.error('program link failed:', gl.getProgramInfoLog(prog));
+  }
+  const uniforms = {};
+  const seen = new Set();
+  const pattern = /uniform\s+\w+\s+(\w+)\s*;/g;
+  for (const src of [vsSrc, fsSrc]) {
+    let hit;
+    while ((hit = pattern.exec(src)) !== null) {
+      const name = hit[1];
+      if (seen.has(name)) continue;
+      seen.add(name);
+      uniforms[name] = gl.getUniformLocation(prog, name);
+    }
+  }
+  return { prog, u: uniforms };
+}
+
+// ------------------------------------------------------------------
+// Matrices (column-major, matching uniformMatrix4fv transpose
+// false). Angles are radians; yaw turns around Y, pitch around X,
+// roll around Z, applied yaw-then-pitch-then-roll for models.
+// ------------------------------------------------------------------
+
+function blank() {
+  return new Float32Array(16);
+}
+
 export const M = {
-  ident: () => [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+  ident() {
+    const m = blank();
+    m[0] = 1; m[5] = 1; m[10] = 1; m[15] = 1;
+    return m;
+  },
+
+  // out = a * b, so b's transform happens first in model space.
   mul(a, b) {
-    const o = new Array(16);
-    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
-      o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+    const o = blank();
+    for (let col = 0; col < 4; col++) {
+      for (let row = 0; row < 4; row++) {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[col * 4 + k];
+        o[col * 4 + row] = sum;
+      }
     }
     return o;
   },
-  perspective(fovy, aspect, near, far) {
-    const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
-    return [f/aspect,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];
-  },
-  translate(x, y, z) { const m = M.ident(); m[12]=x; m[13]=y; m[14]=z; return m; },
-  scale(x, y, z) { return [x,0,0,0, 0,y,0,0, 0,0,z,0, 0,0,0,1]; },
-  rotX(a) { const c=Math.cos(a), s=Math.sin(a); return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]; },
-  rotY(a) { const c=Math.cos(a), s=Math.sin(a); return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]; },
-  rotZ(a) { const c=Math.cos(a), s=Math.sin(a); return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1]; },
-  // compose T * Ry * Rx * Rz * S — the one model-matrix recipe used everywhere
-  compose(x, y, z, ry = 0, rx = 0, rz = 0, sx = 1, sy = sx, sz = sx) {
-    let m = M.translate(x, y, z);
-    if (ry) m = M.mul(m, M.rotY(ry));
-    if (rx) m = M.mul(m, M.rotX(rx));
-    if (rz) m = M.mul(m, M.rotZ(rz));
-    if (sx !== 1 || sy !== 1 || sz !== 1) m = M.mul(m, M.scale(sx, sy, sz));
+
+  translate(x, y, z) {
+    const m = M.ident();
+    m[12] = x; m[13] = y; m[14] = z;
     return m;
   },
-  // view matrix from eye position + yaw/pitch (FPS camera)
-  view(x, y, z, yaw, pitch, roll = 0) {
-    let m = M.rotZ(-roll);
-    m = M.mul(m, M.rotX(-pitch));
-    m = M.mul(m, M.rotY(-yaw));
-    m = M.mul(m, M.translate(-x, -y, -z));
+
+  rotY(angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const m = M.ident();
+    m[0] = c; m[2] = -s;
+    m[8] = s; m[10] = c;
+    return m;
+  },
+
+  rotX(angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const m = M.ident();
+    m[5] = c; m[6] = s;
+    m[9] = -s; m[10] = c;
+    return m;
+  },
+
+  rotZ(angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const m = M.ident();
+    m[0] = c; m[1] = s;
+    m[4] = -s; m[5] = c;
+    return m;
+  },
+
+  scale(s) {
+    const m = M.ident();
+    m[0] = s; m[5] = s; m[10] = s;
+    return m;
+  },
+
+  // Place a model: uniform scale, roll, pitch, yaw, then move.
+  // Yaw zero leaves the model's +Z face pointing at +Z world;
+  // positive yaw swings that face toward +X.
+  compose(x, y, z, yaw = 0, pitch = 0, roll = 0, s = 1) {
+    let m = M.translate(x, y, z);
+    if (yaw) m = M.mul(m, M.rotY(yaw));
+    if (pitch) m = M.mul(m, M.rotX(pitch));
+    if (roll) m = M.mul(m, M.rotZ(roll));
+    if (s !== 1) m = M.mul(m, M.scale(s));
+    return m;
+  },
+
+  perspective(fovY, aspect, near, far) {
+    const f = 1 / Math.tan(fovY / 2);
+    const m = blank();
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + near) / (near - far);
+    m[11] = -1;
+    m[14] = (2 * far * near) / (near - far);
+    return m;
+  },
+
+  // Camera matrix. The game passes yaw already offset by PI, so
+  // view forward for argument a is (-sin a, sin pitch, -cos a):
+  // at a = PI the camera looks down +Z, matching heading zero.
+  view(x, y, z, yaw, pitch = 0, roll = 0) {
+    const cp = Math.cos(pitch);
+    const fwd = [-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp];
+    let right = cross(fwd, [0, 1, 0]);
+    const rl = Math.hypot(right[0], right[1], right[2]) || 1;
+    right = [right[0] / rl, right[1] / rl, right[2] / rl];
+    let up = cross(right, fwd);
+    if (roll) {
+      const c = Math.cos(roll), s = Math.sin(roll);
+      const r2 = [
+        right[0] * c + up[0] * s,
+        right[1] * c + up[1] * s,
+        right[2] * c + up[2] * s,
+      ];
+      const u2 = [
+        up[0] * c - right[0] * s,
+        up[1] * c - right[1] * s,
+        up[2] * c - right[2] * s,
+      ];
+      right = r2; up = u2;
+    }
+    const m = M.ident();
+    m[0] = right[0]; m[4] = right[1]; m[8] = right[2];
+    m[1] = up[0]; m[5] = up[1]; m[9] = up[2];
+    m[2] = -fwd[0]; m[6] = -fwd[1]; m[10] = -fwd[2];
+    m[12] = -(right[0] * x + right[1] * y + right[2] * z);
+    m[13] = -(up[0] * x + up[1] * y + up[2] * z);
+    m[14] = fwd[0] * x + fwd[1] * y + fwd[2] * z;
     return m;
   },
 };
 
-// --- geometry builder: positions, normals, uvs, vertex colours ---
+function cross(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function xformPoint(m, p) {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+  ];
+}
+
+function xformDir(m, d) {
+  const v = [
+    m[0] * d[0] + m[4] * d[1] + m[8] * d[2],
+    m[1] * d[0] + m[5] * d[1] + m[9] * d[2],
+    m[2] * d[0] + m[6] * d[1] + m[10] * d[2],
+  ];
+  const len = Math.hypot(v[0], v[1], v[2]) || 1;
+  return [v[0] / len, v[1] / len, v[2] / len];
+}
+
+// ------------------------------------------------------------------
+// Geometry builder. Vertices interleave as
+//   position(3) normal(3) colour(3) uv(2)  = 11 floats.
+// Shapes append triangles in local space; an optional matrix
+// bakes a transform into vertices (hair strands, arms, teeth).
+// ------------------------------------------------------------------
+
+const STRIDE = 11;
+
 export class Geo {
-  constructor() { this.pos = []; this.nor = []; this.uv = []; this.col = []; }
-  vert(x, y, z, nx, ny, nz, u, v, c) {
-    this.pos.push(x, y, z); this.nor.push(nx, ny, nz);
-    this.uv.push(u, v); this.col.push(c[0], c[1], c[2]);
+  constructor() {
+    this.data = [];
   }
-  tri(a, b, c, n, uvs, col) {
-    this.vert(...a, ...n, uvs[0], uvs[1], col);
-    this.vert(...b, ...n, uvs[2], uvs[3], col);
-    this.vert(...c, ...n, uvs[4], uvs[5], col);
+
+  vert(p, n, colour, u, v) {
+    this.data.push(
+      p[0], p[1], p[2],
+      n[0], n[1], n[2],
+      colour[0], colour[1], colour[2],
+      u, v,
+    );
   }
-  quad(a, b, c, d, n, u0, v0, u1, v1, col) {
-    this.tri(a, b, c, n, [u0, v0, u1, v0, u1, v1], col);
-    this.tri(a, c, d, n, [u0, v0, u1, v1, u0, v1], col);
+
+  tri(a, b, c, n, colour, uvs) {
+    const uv = uvs || [[0, 0], [1, 0], [0, 1]];
+    this.vert(a, n, colour, uv[0][0], uv[0][1]);
+    this.vert(b, n, colour, uv[1][0], uv[1][1]);
+    this.vert(c, n, colour, uv[2][0], uv[2][1]);
   }
-  // axis-aligned box centred at (x,y,z), uv scaled so textures tile by size
-  box(x, y, z, w, h, d, col = [1,1,1], uvScale = 1) {
-    const x0=x-w/2, x1=x+w/2, y0=y-h/2, y1=y+h/2, z0=z-d/2, z1=z+d/2;
+
+  quad(a, b, c, d, n, colour, uvScale = 1) {
     const s = uvScale;
-    this.quad([x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1],[0,0,1],0,0,w*s,h*s,col);
-    this.quad([x1,y0,z0],[x0,y0,z0],[x0,y1,z0],[x1,y1,z0],[0,0,-1],0,0,w*s,h*s,col);
-    this.quad([x1,y0,z1],[x1,y0,z0],[x1,y1,z0],[x1,y1,z1],[1,0,0],0,0,d*s,h*s,col);
-    this.quad([x0,y0,z0],[x0,y0,z1],[x0,y1,z1],[x0,y1,z0],[-1,0,0],0,0,d*s,h*s,col);
-    this.quad([x0,y1,z1],[x1,y1,z1],[x1,y1,z0],[x0,y1,z0],[0,1,0],0,0,w*s,d*s,col);
-    this.quad([x0,y0,z0],[x1,y0,z0],[x1,y0,z1],[x0,y0,z1],[0,-1,0],0,0,w*s,d*s,col);
+    this.tri(a, b, c, n, colour, [[0, 0], [s, 0], [s, s]]);
+    this.tri(a, c, d, n, colour, [[0, 0], [s, s], [0, s]]);
+  }
+
+  // Axis-aligned box centred at (cx,cy,cz) with full sizes.
+  box(cx, cy, cz, sx, sy, sz, colour, uvScale = 1) {
+    const x0 = cx - sx / 2, x1 = cx + sx / 2;
+    const y0 = cy - sy / 2, y1 = cy + sy / 2;
+    const z0 = cz - sz / 2, z1 = cz + sz / 2;
+    this.quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+      [0, 0, 1], colour, uvScale);
+    this.quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0],
+      [0, 0, -1], colour, uvScale);
+    this.quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1],
+      [1, 0, 0], colour, uvScale);
+    this.quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0],
+      [-1, 0, 0], colour, uvScale);
+    this.quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0],
+      [0, 1, 0], colour, uvScale);
+    this.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1],
+      [0, -1, 0], colour, uvScale);
     return this;
   }
-  // tapered cylinder along +Y, base at y0. Optionally transformed by a matrix.
-  cylinder(x, y, z, rBot, rTop, h, col = [1,1,1], seg = 10, mat = null, capTop = true) {
-    const P = (px, py, pz) => {
-      if (!mat) return [x+px, y+py, z+pz];
-      const m = mat;
+
+  // Vertical tapered tube: rBot at bottom rim, rTop at top rim,
+  // height h centred on cy. Optional matrix; caps=false opens it.
+  cylinder(cx, cy, cz, rTop, rBot, h, colour, seg = 10, matrix = null, caps = true) {
+    const yBot = cy - h / 2, yTop = cy + h / 2;
+    const ring = (y, r, i) => {
+      const a = (i / seg) * Math.PI * 2;
+      return [cx + Math.sin(a) * r, y, cz + Math.cos(a) * r];
+    };
+    const emit = (a, b, c, n, uvs) => {
+      if (matrix) {
+        this.tri(xformPoint(matrix, a), xformPoint(matrix, b),
+          xformPoint(matrix, c), xformDir(matrix, n), colour, uvs);
+      } else {
+        this.tri(a, b, c, n, colour, uvs);
+      }
+    };
+    for (let i = 0; i < seg; i++) {
+      const b0 = ring(yBot, rBot, i), b1 = ring(yBot, rBot, i + 1);
+      const t0 = ring(yTop, rTop, i), t1 = ring(yTop, rTop, i + 1);
+      const aMid = ((i + 0.5) / seg) * Math.PI * 2;
+      const n = [Math.sin(aMid), 0, Math.cos(aMid)];
+      const u0 = i / seg, u1 = (i + 1) / seg;
+      emit(b0, b1, t1, n, [[u0, 0], [u1, 0], [u1, 1]]);
+      emit(b0, t1, t0, n, [[u0, 0], [u1, 1], [u0, 1]]);
+      if (caps) {
+        emit([cx, yTop, cz], t0, t1, [0, 1, 0], [[0.5, 0.5], [u0, 1], [u1, 1]]);
+        emit([cx, yBot, cz], b1, b0, [0, -1, 0], [[0.5, 0.5], [u1, 0], [u0, 0]]);
+      }
+    }
+    return this;
+  }
+
+  // Ellipsoid: radius r, vertical squash/stretch via yScale.
+  sphere(cx, cy, cz, r, colour, seg = 12, rings = 8, yScale = 1) {
+    const point = (i, j) => {
+      const theta = (i / seg) * Math.PI * 2;
+      const phi = (j / rings) * Math.PI;
+      const sp = Math.sin(phi);
       return [
-        m[0]*px + m[4]*py + m[8]*pz + m[12],
-        m[1]*px + m[5]*py + m[9]*pz + m[13],
-        m[2]*px + m[6]*py + m[10]*pz + m[14],
+        cx + Math.sin(theta) * sp * r,
+        cy + Math.cos(phi) * r * yScale,
+        cz + Math.cos(theta) * sp * r,
       ];
     };
-    const N = (nx, ny, nz) => {
-      if (!mat) return [nx, ny, nz];
-      const m = mat;
-      const vx = m[0]*nx + m[4]*ny + m[8]*nz;
-      const vy = m[1]*nx + m[5]*ny + m[9]*nz;
-      const vz = m[2]*nx + m[6]*ny + m[10]*nz;
-      const l = Math.hypot(vx, vy, vz) || 1;
-      return [vx/l, vy/l, vz/l];
+    const normalAt = (p) => {
+      const v = [(p[0] - cx) / (r || 1),
+        (p[1] - cy) / ((r * yScale) || 1),
+        (p[2] - cz) / (r || 1)];
+      const len = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / len, v[1] / len, v[2] / len];
     };
-    for (let i = 0; i < seg; i++) {
-      const a0 = (i/seg)*Math.PI*2, a1 = ((i+1)/seg)*Math.PI*2;
-      const c0=Math.cos(a0), s0=Math.sin(a0), c1=Math.cos(a1), s1=Math.sin(a1);
-      const slope = (rBot - rTop) / h;
-      const n0 = N(c0, slope, s0), n1 = N(c1, slope, s1);
-      const b0=P(c0*rBot,0,s0*rBot), b1=P(c1*rBot,0,s1*rBot);
-      const t0=P(c0*rTop,h,s0*rTop), t1=P(c1*rTop,h,s1*rTop);
-      this.vert(...b0, ...n0, i/seg*2, 0, col);
-      this.vert(...b1, ...n1, (i+1)/seg*2, 0, col);
-      this.vert(...t1, ...n1, (i+1)/seg*2, h, col);
-      this.vert(...b0, ...n0, i/seg*2, 0, col);
-      this.vert(...t1, ...n1, (i+1)/seg*2, h, col);
-      this.vert(...t0, ...n0, i/seg*2, h, col);
-      if (capTop && rTop > 0.001) {
-        const ctr = P(0, h, 0), up = N(0, 1, 0);
-        this.vert(...ctr, ...up, 0.5, 0.5, col);
-        this.vert(...t0, ...up, c0*0.5+0.5, s0*0.5+0.5, col);
-        this.vert(...t1, ...up, c1*0.5+0.5, s1*0.5+0.5, col);
-      }
-    }
-    return this;
-  }
-  sphere(x, y, z, r, col = [1,1,1], seg = 12, rings = 9, squashY = 1) {
     for (let j = 0; j < rings; j++) {
-      const p0 = (j/rings)*Math.PI, p1 = ((j+1)/rings)*Math.PI;
       for (let i = 0; i < seg; i++) {
-        const a0 = (i/seg)*Math.PI*2, a1 = ((i+1)/seg)*Math.PI*2;
-        const pt = (p, a) => [
-          x + r*Math.sin(p)*Math.cos(a),
-          y + r*Math.cos(p)*squashY,
-          z + r*Math.sin(p)*Math.sin(a),
-        ];
-        const nm = (p, a) => [Math.sin(p)*Math.cos(a), Math.cos(p), Math.sin(p)*Math.sin(a)];
-        const A=pt(p0,a0), B=pt(p0,a1), C=pt(p1,a1), D=pt(p1,a0);
-        this.vert(...A, ...nm(p0,a0), i/seg, j/rings, col);
-        this.vert(...C, ...nm(p1,a1), (i+1)/seg, (j+1)/rings, col);
-        this.vert(...B, ...nm(p0,a1), (i+1)/seg, j/rings, col);
-        this.vert(...A, ...nm(p0,a0), i/seg, j/rings, col);
-        this.vert(...D, ...nm(p1,a0), i/seg, (j+1)/rings, col);
-        this.vert(...C, ...nm(p1,a1), (i+1)/seg, (j+1)/rings, col);
+        const a = point(i, j), b = point(i + 1, j);
+        const c = point(i + 1, j + 1), d = point(i, j + 1);
+        const u0 = i / seg, u1 = (i + 1) / seg;
+        const v0 = j / rings, v1 = (j + 1) / rings;
+        this.vert(a, normalAt(a), colour, u0, v0);
+        this.vert(b, normalAt(b), colour, u1, v0);
+        this.vert(c, normalAt(c), colour, u1, v1);
+        this.vert(a, normalAt(a), colour, u0, v0);
+        this.vert(c, normalAt(c), colour, u1, v1);
+        this.vert(d, normalAt(d), colour, u0, v1);
       }
     }
     return this;
   }
-  // torus lying in XY plane facing +Z (portal ring)
-  torus(x, y, z, R, r, col = [1,1,1], seg = 28, tube = 10) {
+
+  // Flat ring in the XZ plane: sash, collar, halo.
+  torus(cx, cy, cz, ringR, tubeR, colour, seg = 16, tubeSeg = 8) {
+    const point = (i, j) => {
+      const a = (i / seg) * Math.PI * 2;
+      const b = (j / tubeSeg) * Math.PI * 2;
+      const rr = ringR + Math.cos(b) * tubeR;
+      return [
+        cx + Math.sin(a) * rr,
+        cy + Math.sin(b) * tubeR,
+        cz + Math.cos(a) * rr,
+      ];
+    };
+    const normalAt = (i, j) => {
+      const a = (i / seg) * Math.PI * 2;
+      const b = (j / tubeSeg) * Math.PI * 2;
+      return [Math.sin(a) * Math.cos(b), Math.sin(b),
+        Math.cos(a) * Math.cos(b)];
+    };
     for (let i = 0; i < seg; i++) {
-      const a0=(i/seg)*Math.PI*2, a1=((i+1)/seg)*Math.PI*2;
-      for (let j = 0; j < tube; j++) {
-        const b0=(j/tube)*Math.PI*2, b1=((j+1)/tube)*Math.PI*2;
-        const pt=(a,b)=>[x+(R+r*Math.cos(b))*Math.cos(a), y+(R+r*Math.cos(b))*Math.sin(a), z+r*Math.sin(b)];
-        const nm=(a,b)=>[Math.cos(b)*Math.cos(a), Math.cos(b)*Math.sin(a), Math.sin(b)];
-        const A=pt(a0,b0),B=pt(a1,b0),C=pt(a1,b1),D=pt(a0,b1);
-        this.vert(...A,...nm(a0,b0),i/seg,j/tube,col);
-        this.vert(...B,...nm(a1,b0),(i+1)/seg,j/tube,col);
-        this.vert(...C,...nm(a1,b1),(i+1)/seg,(j+1)/tube,col);
-        this.vert(...A,...nm(a0,b0),i/seg,j/tube,col);
-        this.vert(...C,...nm(a1,b1),(i+1)/seg,(j+1)/tube,col);
-        this.vert(...D,...nm(a0,b1),i/seg,(j+1)/tube,col);
+      for (let j = 0; j < tubeSeg; j++) {
+        const a = point(i, j), b = point(i + 1, j);
+        const c = point(i + 1, j + 1), d = point(i, j + 1);
+        this.vert(a, normalAt(i, j), colour, i / seg, j / tubeSeg);
+        this.vert(b, normalAt(i + 1, j), colour, (i + 1) / seg, j / tubeSeg);
+        this.vert(c, normalAt(i + 1, j + 1), colour,
+          (i + 1) / seg, (j + 1) / tubeSeg);
+        this.vert(a, normalAt(i, j), colour, i / seg, j / tubeSeg);
+        this.vert(c, normalAt(i + 1, j + 1), colour,
+          (i + 1) / seg, (j + 1) / tubeSeg);
+        this.vert(d, normalAt(i, j + 1), colour, i / seg, (j + 1) / tubeSeg);
       }
     }
     return this;
   }
+
   build(gl) {
-    const mk = (arr, size) => {
-      const buf = gl.createBuffer();
-      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW);
-      return { buf, size };
-    };
-    return {
-      count: this.pos.length / 3,
-      pos: mk(this.pos, 3), nor: mk(this.nor, 3),
-      uv: mk(this.uv, 2), col: mk(this.col, 3),
-    };
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER,
+      new Float32Array(this.data), gl.STATIC_DRAW);
+    return { buf, count: this.data.length / STRIDE };
   }
 }
 
 export function bindMesh(gl, prog, mesh) {
-  const bind = (name, part) => {
+  gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buf);
+  const bytes = STRIDE * 4;
+  const wire = (name, size, offsetFloats) => {
     const loc = gl.getAttribLocation(prog, name);
     if (loc < 0) return;
-    gl.bindBuffer(gl.ARRAY_BUFFER, part.buf);
     gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, part.size, gl.FLOAT, false, 0, 0);
+    gl.vertexAttribPointer(loc, size, gl.FLOAT, false,
+      bytes, offsetFloats * 4);
   };
-  bind('aPos', mesh.pos); bind('aNor', mesh.nor);
-  bind('aUv', mesh.uv); bind('aCol', mesh.col);
+  wire('aPos', 3, 0);
+  wire('aNorm', 3, 3);
+  wire('aColor', 3, 6);
+  wire('aUv', 2, 9);
 }
 
-// Lit shader shared by textured world geometry and coloured creature parts.
-// Lantern point light + moon ambient + exit glow + exponential fog.
+// Lit shader: flickering lantern point light, faint exit glow,
+// wet specular sheen, lightning flash, silhouette mode for the
+// Warden in a flash, exponential fog swallowing distance.
 export const LIT_VS = `
-attribute vec3 aPos; attribute vec3 aNor; attribute vec2 aUv; attribute vec3 aCol;
-uniform mat4 uMvp; uniform mat4 uModel;
-varying vec3 vWorld; varying vec3 vNor; varying vec2 vUv; varying vec3 vCol;
+attribute vec3 aPos;
+attribute vec3 aNorm;
+attribute vec3 aColor;
+attribute vec2 aUv;
+uniform mat4 uMvp;
+uniform mat4 uModel;
+varying vec3 vWorld;
+varying vec3 vNorm;
+varying vec3 vColor;
+varying vec2 vUv;
 void main() {
-  vec4 w = uModel * vec4(aPos, 1.0);
-  vWorld = w.xyz;
-  vNor = normalize(mat3(uModel) * aNor);
-  vUv = aUv; vCol = aCol;
+  vec4 world = uModel * vec4(aPos, 1.0);
+  vWorld = world.xyz;
+  vNorm = normalize(mat3(uModel[0].xyz, uModel[1].xyz, uModel[2].xyz) * aNorm);
+  vColor = aColor;
+  vUv = aUv;
   gl_Position = uMvp * vec4(aPos, 1.0);
-}`;
+}
+`;
+
 export const LIT_FS = `
 precision mediump float;
-uniform sampler2D uTex; uniform float uUseTex;
-uniform vec3 uCam; uniform vec3 uLantern; uniform float uFlicker;
-uniform vec3 uFlame; // lantern colour: warm paper, or corpse-green
-uniform vec3 uExit; uniform float uExitGlow; uniform float uEmissive;
-uniform vec3 uFogColor; uniform float uFogDensity; uniform float uWet;
-uniform float uFlash; uniform float uSilhouette;
-varying vec3 vWorld; varying vec3 vNor; varying vec2 vUv; varying vec3 vCol;
+uniform sampler2D uTex;
+uniform float uUseTex;
+uniform vec3 uCam;
+uniform vec3 uLantern;
+uniform float uFlicker;
+uniform vec3 uFlame;
+uniform vec3 uExit;
+uniform float uExitGlow;
+uniform float uEmissive;
+uniform float uWet;
+uniform float uFlash;
+uniform float uSilhouette;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+varying vec3 vWorld;
+varying vec3 vNorm;
+varying vec3 vColor;
+varying vec2 vUv;
 void main() {
-  vec3 base = vCol;
-  if (uUseTex > 0.5) base *= texture2D(uTex, vUv).rgb;
-  vec3 n = normalize(vNor);
-  vec3 toL = uLantern - vWorld;
-  float dist = length(toL);
-  vec3 l = toL / max(dist, 0.001);
-  float atten = uFlicker * 3.1 / (1.0 + dist * dist * 0.95);
-  float diff = max(dot(n, l), 0.0);
-  vec3 v = normalize(uCam - vWorld);
-  vec3 hv = normalize(l + v);
-  float spec = pow(max(dot(n, hv), 0.0), 42.0) * uWet * atten * 0.9;
-  vec3 moon = vec3(0.030, 0.040, 0.075) * (0.30 + 0.70 * max(n.y, 0.0));
-  float ed = length(uExit - vWorld);
-  vec3 exitLight = vec3(0.15, 0.9, 0.75) * uExitGlow * 3.2 / (1.0 + ed * ed * 0.8)
-                 * (0.3 + 0.7 * max(dot(n, normalize(uExit - vWorld)), 0.0));
-  // lightning: a cold blue-white wash from the sky, so anything the
-  // flash catches stands out as a black cut-out against it
-  vec3 skyDir = normalize(vec3(-0.35, 0.85, -0.40));
-  vec3 flashLight = vec3(0.42, 0.50, 0.72) * uFlash
-                  * (0.55 + 0.65 * max(dot(n, skyDir), 0.0));
-  vec3 col = base * (moon + flashLight + uFlame * diff * atten + exitLight)
-           + uFlame * spec
-           + base * uEmissive;
+  vec3 albedo = vColor;
+  if (uUseTex > 0.5) albedo *= texture2D(uTex, vUv).rgb;
+  vec3 n = normalize(vNorm);
+  vec3 toLantern = uLantern - vWorld;
+  float lanternDist = length(toLantern);
+  vec3 ldir = toLantern / max(lanternDist, 0.001);
+  float diffuse = max(dot(n, ldir), 0.0);
+  float falloff = uFlicker / (1.0 + 0.16 * lanternDist * lanternDist);
+  vec3 lit = albedo * (0.035 + diffuse * falloff) * uFlame;
+  vec3 viewDir = normalize(uCam - vWorld);
+  vec3 halfVec = normalize(ldir + viewDir);
+  float spec = pow(max(dot(n, halfVec), 0.0), 42.0);
+  lit += uFlame * spec * uWet * falloff * 0.55;
+  float exitDist = length(uExit - vWorld);
+  float exitFall = uExitGlow / (1.0 + 0.30 * exitDist * exitDist);
+  lit += albedo * vec3(0.25, 0.85, 0.45) * exitFall * 0.8;
+  lit += albedo * vec3(0.55, 0.62, 0.85) * uFlash
+    * (0.35 + 0.65 * max(n.y, 0.0));
+  lit += albedo * uEmissive;
+  lit = mix(lit, vec3(0.0), uSilhouette * 0.92);
   float camDist = length(uCam - vWorld);
   float fog = 1.0 - exp(-uFogDensity * uFogDensity * camDist * camDist);
-  vec3 fogCol = mix(uFogColor, vec3(0.34, 0.40, 0.56), uFlash * 0.55);
-  col = mix(col, fogCol, clamp(fog, 0.0, 1.0));
-  // silhouette pass: crush to near-black AFTER fog, so she stays a
-  // solid black shape even at corridor distance during the flash
-  col = mix(col, vec3(0.003, 0.004, 0.010), clamp(uSilhouette, 0.0, 1.0) * 0.96);
-  gl_FragColor = vec4(col, 1.0);
-}`;
+  vec3 colour = mix(lit, uFogColor, clamp(fog, 0.0, 1.0));
+  gl_FragColor = vec4(colour, 1.0);
+}
+`;
 
+// Sprite shader: textured quads (rain, paper slips, puddle faces)
+// sharing the same fog so they drown in it at distance.
 export const SPRITE_VS = `
-attribute vec3 aPos; attribute vec2 aUv;
+attribute vec3 aPos;
+attribute vec2 aUv;
 uniform mat4 uVp;
-varying vec2 vUv; varying float vDist;
 uniform vec3 uCam;
+varying vec2 vUv;
+varying float vDist;
 void main() {
   vUv = aUv;
   vDist = length(uCam - aPos);
   gl_Position = uVp * vec4(aPos, 1.0);
-}`;
+}
+`;
+
 export const SPRITE_FS = `
 precision mediump float;
-uniform sampler2D uTex; uniform float uAlpha; uniform vec3 uTint;
-uniform vec3 uFogColor; uniform float uFogDensity;
-varying vec2 vUv; varying float vDist;
+uniform sampler2D uTex;
+uniform float uAlpha;
+uniform vec3 uTint;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+varying vec2 vUv;
+varying float vDist;
 void main() {
-  vec4 t = texture2D(uTex, vUv);
+  vec4 tex = texture2D(uTex, vUv);
   float fog = 1.0 - exp(-uFogDensity * uFogDensity * vDist * vDist);
-  vec3 col = mix(t.rgb * uTint, uFogColor, clamp(fog, 0.0, 1.0) * 0.85);
-  gl_FragColor = vec4(col, t.a * uAlpha);
-}`;
+  vec3 colour = mix(tex.rgb * uTint, uFogColor, clamp(fog, 0.0, 1.0));
+  gl_FragColor = vec4(colour, tex.a * uAlpha * (1.0 - fog * 0.85));
+}
+`;
