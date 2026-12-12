@@ -2340,11 +2340,14 @@ function startPaperEffigy() {
   const fx = Math.sin(player.yaw), fy = Math.cos(player.yaw);
   let spot = null;
   // she must be discovered standing there, back of the head first:
-  // sweep visible rays ahead before falling back to a corridor cell
-  for (const ang of [0, 0.32, -0.32, 0.65, -0.65, 1.0, -1.0]) {
+  // sweep visible rays, front first but all around — self-play
+  // found short corridors starving the event, and a fallback cell
+  // around a corner could never be stared at. Visible or not at all.
+  for (const ang of [0, 0.32, -0.32, 0.65, -0.65, 1.0, -1.0,
+    1.5, -1.5, 2.2, -2.2, Math.PI]) {
     const ca = Math.cos(ang), sa = Math.sin(ang);
     const rx = fx * ca - fy * sa, ry = fx * sa + fy * ca;
-    for (const d of [4.1, 3.7, 4.5, 3.3, 2.9]) {
+    for (const d of [3.9, 3.5, 4.3, 3.1, 2.7, 2.35, 2.05, 1.82]) {
       const x = player.x + rx * d, y = player.y + ry * d;
       if (!blocked(x, y) && clearRay(player.x, player.y, x, y)) {
         spot = { x, y }; break;
@@ -2361,9 +2364,7 @@ function startPaperEffigy() {
       const dx = x - player.x, dy = y - player.y;
       const d = Math.max(0.01, Math.hypot(dx, dy));
       const dot = (dx * fx + dy * fy) / d;
-      // self-play: the fallback once put her behind a wall while the
-      // message told you to stare at her. Front-ish or not at all.
-      if (dot < 0.15) continue;
+      if (!clearRay(player.x, player.y, x, y)) continue;
       const score = dot * 1.5 - Math.abs(fd - 5) * 0.2;
       if (!spot || score > spot.score) spot = { x, y, score };
     }
@@ -2382,7 +2383,10 @@ function startPaperEffigy() {
   const pan = Math.max(-1, Math.min(1, (dx * -fy + dy * fx) / d));
   sfx.paperCreak(pan, Math.max(0.2, 1 - d / 6), 0.12);
   shake = Math.max(shake, 2.5);
-  say('A paper effigy. Its head is turned away. Keep your eyes on it…', 3800);
+  const dot = (dx * fx + dy * fy) / d;
+  say(dot > 0.35
+    ? 'A paper effigy. Its head is turned away. Keep your eyes on it…'
+    : 'Paper creaks nearby. Find her — then do not look away…', 3800);
   return true;
 }
 function endPaperEffigy(kind) {
@@ -3220,7 +3224,7 @@ function drawSprite(texture, center, size, vp, cam, alpha = 1, tint = [1,1,1], o
   const verts = [], uvs = [];
   const corner = (sx, sy, u, v) => {
     verts.push(cx + right[0] * hw * sx, cy + hh * sy, cz + right[2] * hw * sx);
-    uvs.push(u, v);
+    uvs.push(u, opts.flipY ? 1 - v : v);
   };
   corner(-1, -1, 0, 0); corner(1, -1, 1, 0); corner(1, 1, 1, 1);
   corner(-1, -1, 0, 0); corner(1, 1, 1, 1); corner(-1, 1, 0, 1);
@@ -3576,490 +3580,574 @@ function drawHairCurtain(vp, t) {
   gl.drawArrays(gl.LINES, 0, N * SEG * 2);
   gl.disable(gl.BLEND);
 }
+// ---------- frame renderer (rewritten: helper-driven, same scene) ----------
+// One frame: camera, lantern flicker, opaque world, her many shapes,
+// then the transparent sprite pass sorted far-to-near, then the HUD.
 function render(dt) {
-  const t = shotMode ? 12.34 : now() / 1000;
+  const clock = shotMode ? 12.34 : now() / 1000;
   gl.viewport(0, 0, canvas.width, canvas.height);
   gl.clearColor(FOG[0], FOG[1], FOG[2], 1);
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);
-  const eye = playerWorld();
-  const fx = Math.sin(player.yaw), fz = Math.cos(player.yaw);
-  let cam = eye, camPitch = player.pitch;
+
+  const eyePos = playerWorld();
+  const fwdX = Math.sin(player.yaw);
+  const fwdZ = Math.cos(player.yaw);
+  let camPos = eyePos;
+  let camTilt = player.pitch;
   if (thirdPerson && state !== 'scare') {
-    // pull back behind the lantern-bearer, stopping short of walls
-    let back = 3.4;
-    while (back > 0.6 && blocked(player.x - fx * back / CELL, player.y - fz * back / CELL)) back -= 0.3;
-    cam = [eye[0] - fx * back, eye[1] + 0.85, eye[2] - fz * back];
-    camPitch = player.pitch - 0.22;
+    // third person: retreat behind the bearer until a wall objects
+    let retreat = 3.4;
+    const hitsWall = (d) => blocked(player.x - fwdX * d / CELL,
+      player.y - fwdZ * d / CELL);
+    while (retreat > 0.6 && hitsWall(retreat)) retreat -= 0.3;
+    camPos = [eyePos[0] - fwdX * retreat, eyePos[1] + 0.85,
+      eyePos[2] - fwdZ * retreat];
+    camTilt = player.pitch - 0.22;
   }
-  const shakeYaw = (Math.random() - 0.5) * shake * 0.004;
-  const shakePitch = (Math.random() - 0.5) * shake * 0.004;
-  const proj = M.perspective(1.22, canvas.width / canvas.height, 0.05, 160);
-  const view = M.view(cam[0], cam[1], cam[2], player.yaw + Math.PI + shakeYaw, camPitch + shakePitch, shakeYaw * 2);
-  const vp = M.mul(proj, view);
-  // lantern flicker: layered sine + rare sputter dips; dies down in a scare
-  const sputter = (Math.sin(t * 0.9) > 0.965 || Math.sin(t * 2.7 + 1.3) > 0.985) ? 0.4 : 1;
-  let flicker = (0.86 + 0.09 * Math.sin(t * 11) + 0.07 * Math.sin(t * 23 + 2)) * sputter;
-  if (state === 'scare') flicker *= 0.55 + Math.random() * 0.5;
-  flicker *= 0.012 + 0.988 * Math.pow(lanternLevel, 1.6); // a dead lantern lights nothing
-  flicker *= 0.02 + 0.98 * stillDim; // she blows it out; the world goes with it
-  const lantern = [eye[0] + fx * 0.35, eye[1] - 0.18, eye[2] + fz * 0.35];
+  const jitterYaw = (Math.random() - 0.5) * shake * 0.004;
+  const jitterPitch = (Math.random() - 0.5) * shake * 0.004;
+  const projM = M.perspective(1.22, canvas.width / canvas.height, 0.05, 160);
+  const viewM = M.view(camPos[0], camPos[1], camPos[2],
+    player.yaw + Math.PI + jitterYaw, camTilt + jitterPitch, jitterYaw * 2);
+  const vpM = M.mul(projM, viewM);
 
-  drawStars(vp, cam);
-  const I = M.ident();
-  // lightning washes the world cold blue-white; she stays black in it
-  drawLit(scene.floor, tex.floor, I, vp, cam, lantern, flicker, { wet: 1, flash: lightning });
-  drawLit(scene.port, tex.rust, I, vp, cam, lantern, flicker, { wet: 0.4, flash: lightning });
-  drawLit(scene.walls, tex.stone, I, vp, cam, lantern, flicker, { wet: 0.55, flash: lightning });
-  drawLit(scene.props, tex.rust, I, vp, cam, lantern, flicker, { wet: 0.7, flash: lightning });
-  drawLit(scene.crates, tex.wood, I, vp, cam, lantern, flicker, { wet: 0.3, flash: lightning });
+  // flame: layered sine wobble, rare sputter dips, panic in a scare,
+  // and two kill-switches — a dead lantern and her blowing it out
+  const sputtering = Math.sin(clock * 0.9) > 0.965
+    || Math.sin(clock * 2.7 + 1.3) > 0.985;
+  let flame = (0.86 + 0.09 * Math.sin(clock * 11)
+    + 0.07 * Math.sin(clock * 23 + 2)) * (sputtering ? 0.4 : 1);
+  if (state === 'scare') flame *= 0.55 + Math.random() * 0.5;
+  flame *= 0.012 + 0.988 * Math.pow(lanternLevel, 1.6);
+  flame *= 0.02 + 0.98 * stillDim;
+  const lampPos = [eyePos[0] + fwdX * 0.35, eyePos[1] - 0.18,
+    eyePos[2] + fwdZ * 0.35];
+
+  drawStars(vpM, camPos);
+  const identity = M.ident();
+  const litPass = (mesh, texture, wetness, extra = {}) =>
+    drawLit(mesh, texture, identity, vpM, camPos, lampPos, flame,
+      { wet: wetness, flash: lightning, ...extra });
+  litPass(scene.floor, tex.floor, 1);
+  litPass(scene.port, tex.rust, 0.4);
+  litPass(scene.walls, tex.stone, 0.55);
+  litPass(scene.props, tex.rust, 0.7);
+  litPass(scene.crates, tex.wood, 0.3);
   if (thirdPerson && state !== 'scare') {
-    const avatarM = M.compose(eye[0], Math.abs(Math.sin(bobPhase)) * 0.05, eye[2], player.yaw);
-    drawLit(avatarMesh, null, avatarM, vp, cam, lantern, flicker, { emissive: 0.04 });
+    const bearerM = M.compose(eyePos[0],
+      Math.abs(Math.sin(bobPhase)) * 0.05, eyePos[2], player.yaw);
+    drawLit(avatarMesh, null, bearerM, vpM, camPos, lampPos, flame,
+      { emissive: 0.04 });
   }
 
-  // exit portal: spinning ring + swirling disc, sealed grey / open teal
-  const [ex, ez] = cellToWorld(exit.x + 0.5, exit.y + 0.5);
-  const open = keysHeld >= keys.length;
-  const portalYaw = Math.atan2(player.x - (exit.x + 0.5), player.y - (exit.y + 0.5));
-  const portalM = M.compose(ex, 1.45 + Math.sin(t * 2) * 0.06, ez, portalYaw, 0, t * 0.7);
-  drawLit(scene.portal, null, portalM, vp, cam, lantern, flicker,
-    { emissive: open ? 0.45 + (exitHunt ? 0.30 * (0.5 + 0.5 * Math.sin(t * 7)) : 0) : 0.10 });
+  // exit portal ring: sealed grey, open teal, hunting pulse at the end
+  const [exitWX, exitWZ] = cellToWorld(exit.x + 0.5, exit.y + 0.5);
+  const portalOpen = keysHeld >= keys.length;
+  const portalFacing = Math.atan2(player.x - (exit.x + 0.5),
+    player.y - (exit.y + 0.5));
+  const portalM = M.compose(exitWX, 1.45 + Math.sin(clock * 2) * 0.06,
+    exitWZ, portalFacing, 0, clock * 0.7);
+  const huntPulse = exitHunt
+    ? 0.30 * (0.5 + 0.5 * Math.sin(clock * 7)) : 0;
+  drawLit(scene.portal, null, portalM, vpM, camPos, lampPos, flame,
+    { emissive: portalOpen ? 0.45 + huntPulse : 0.10 });
 
+  // her bodies. The global `monster` is swapped per shape because
+  // drawMonster reads it; the catcher is restored afterwards.
   const catcher = monster;
-  // silhouette strength follows the flash, then lingers a beat as a
-  // black shape in the returning dark before it is simply gone
-  const silStrength = silhouette
-    ? Math.min(1, Math.max(lightning * 1.5, now() < silhouette.until ? 0.88 : 0))
+  const silAlpha = silhouette
+    ? Math.min(1, Math.max(lightning * 1.5,
+      now() < silhouette.until ? 0.88 : 0))
     : Math.min(1, lightning * 1.5);
-  for (const m of monsters) {
-    if (state === 'scare' && m !== catcher) continue;
-    monster = m;
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: state === 'scare' ? 0 : silStrength });
+  for (const body of monsters) {
+    if (state === 'scare' && body !== catcher) continue;
+    monster = body;
+    drawMonster(vpM, camPos, lampPos, flame, clock,
+      { silhouette: state === 'scare' ? 0 : silAlpha });
   }
   monster = catcher;
+
+  // borrowed-shape apparitions: same rig, borrowed position/pose
+  const paintGhost = (shape, opts) => {
+    const saved = monster;
+    monster = { ...saved, mode: 'wander', revealed: 1, ...shape };
+    drawMonster(vpM, camPos, lampPos, flame, clock, opts);
+    monster = saved;
+  };
+  const facePlayer = (gx, gy) =>
+    Math.atan2(player.x - gx, player.y - gy);
   if (silhouette?.apparition && state === 'play') {
-    // the figure the storm invented: motionless, facing you, arms stiff
-    const real = monster;
-    monster = { ...real, x: silhouette.x, y: silhouette.y, mode: 'wander',
-      phase: 1.7, revealed: 1, lunge: 0.65,
-      face: Math.atan2(player.x - silhouette.x, player.y - silhouette.y) };
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: silStrength, apparition: true, scale: silhouette.scale || 1 });
-    monster = real;
+    paintGhost({ x: silhouette.x, y: silhouette.y, phase: 1.7,
+      lunge: 0.65, face: facePlayer(silhouette.x, silhouette.y) },
+    { silhouette: silAlpha, apparition: true,
+      scale: silhouette.scale || 1 });
   }
   if (watcher && state === 'play') {
-    // you turned around: she stands frozen in your corridor, mostly
-    // silhouette, eyes burning, head tilted too far. She does not move.
-    const real = monster;
-    monster = { ...real, x: watcher.x, y: watcher.y, mode: 'wander',
-      phase: 4.4, revealed: 1, lunge: 0.9,
-      face: Math.atan2(player.x - watcher.x, player.y - watcher.y) };
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: 0.35, apparition: true, watcher: true, scale: 1.08 });
-    monster = real;
+    paintGhost({ x: watcher.x, y: watcher.y, phase: 4.4, lunge: 0.9,
+      face: facePlayer(watcher.x, watcher.y) },
+    { silhouette: 0.35, apparition: true, watcher: true, scale: 1.08 });
   }
-
   if (mirrorWalker && state === 'play') {
-    // she walks backwards, facing you the whole way — arms stiff,
-    // head tilted, never turning her back. That is the wrong part.
-    const real = monster;
-    monster = { ...real, x: mirrorWalker.x, y: mirrorWalker.y, mode: 'wander',
-      phase: mirrorWalker.phase, revealed: 1, lunge: 0.55,
-      face: Math.atan2(player.x - mirrorWalker.x, player.y - mirrorWalker.y) };
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: 0.14, apparition: true, watcher: true, scale: 1.12 });
-    monster = real;
+    paintGhost({ x: mirrorWalker.x, y: mirrorWalker.y,
+      phase: mirrorWalker.phase, lunge: 0.55,
+      face: facePlayer(mirrorWalker.x, mirrorWalker.y) },
+    { silhouette: 0.14, apparition: true, watcher: true, scale: 1.12 });
   }
   if (crawler && state === 'play') {
-    // she crawls: gown dragging in the wet, face low over the stone,
-    // red eyes at ankle height and getting closer
-    const real = monster;
-    monster = { ...real, x: crawler.x, y: crawler.y, mode: 'wander',
-      phase: crawler.phase, revealed: 1, lunge: 0.6,
-      face: Math.atan2(player.x - crawler.x, player.y - crawler.y) };
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: 0, apparition: true, crawl: true, scale: 1.30 });
-    monster = real;
+    paintGhost({ x: crawler.x, y: crawler.y, phase: crawler.phase,
+      lunge: 0.6, face: facePlayer(crawler.x, crawler.y) },
+    { silhouette: 0, apparition: true, crawl: true, scale: 1.30 });
   }
   if (stillOne && state === 'play') {
-    // she does not move. That is the whole of it. In the dark phase
-    // only the eyes are left, closer than they were.
-    const real = monster;
-    monster = { ...real, x: stillOne.x, y: stillOne.y, mode: 'wander',
-      phase: 4.4, revealed: 1, lunge: 0.85,
-      face: Math.atan2(player.x - stillOne.x, player.y - stillOne.y) };
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: stillOne.phase === 'dark' ? 0.92 : 0.06,
-        apparition: true, watcher: true, scale: 1.10 });
-    monster = real;
+    paintGhost({ x: stillOne.x, y: stillOne.y, phase: 4.4, lunge: 0.85,
+      face: facePlayer(stillOne.x, stillOne.y) },
+    { silhouette: stillOne.phase === 'dark' ? 0.92 : 0.06,
+      apparition: true, watcher: true, scale: 1.10 });
   }
   if (shadowCross && state === 'play') {
-    // her shadow crosses first: a black cut-out gliding sideways
-    // through the corridor ahead, gone before the body arrives
-    const real = monster;
-    monster = { ...real, x: shadowCross.x, y: shadowCross.y, mode: 'wander',
-      phase: 2.9, revealed: 1, lunge: 0.35,
-      face: Math.atan2(player.x - shadowCross.x, player.y - shadowCross.y) };
-    drawMonster(vp, cam, lantern, flicker, t,
-      { silhouette: 0.82, apparition: true, scale: 1.28, shadow: true });
-    monster = real;
+    paintGhost({ x: shadowCross.x, y: shadowCross.y, phase: 2.9,
+      lunge: 0.35, face: facePlayer(shadowCross.x, shadowCross.y) },
+    { silhouette: 0.82, apparition: true, scale: 1.28, shadow: true });
   }
-  drawHairCurtain(vp, t);
-  // transparent sprites, far to near
+  drawHairCurtain(vpM, clock);
+
+  // transparent pass, far to near
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   gl.depthMask(false);
-  const sprites = [];
+  const queue = [];
+  const distTo = (wx, wz) => Math.hypot(wx - camPos[0], wz - camPos[2]);
+  const pushSprite = (texture, centre, size, alpha, tint, opts) =>
+    queue.push({ d: distTo(centre[0], centre[2]), tex: texture,
+      c: centre, s: size, a: alpha, tint, opts });
+  const pushCell = (texture, cellX, cellY, height, size, alpha, tint,
+    depthBias = 0, opts) => {
+    const [wx, wz] = cellToWorld(cellX, cellY);
+    queue.push({ d: distTo(wx, wz) + depthBias, tex: texture,
+      c: [wx, height, wz], s: size, a: alpha, tint, opts });
+  };
+
   for (const [lx, ly, lz] of scene.lamps) {
-    sprites.push({ d: Math.hypot(lx - cam[0], lz - cam[2]), tex: tex.glow,
-      c: [lx, ly, lz], s: 1.5, a: 0.5, tint: [1, 0.72, 0.38] });
+    pushSprite(tex.glow, [lx, ly, lz], 1.5, 0.5, [1, 0.72, 0.38]);
   }
-  for (const k of keys) if (!k.taken) {
-    const [kx, kz] = cellToWorld(k.x + 0.5, k.y + 0.5);
-    sprites.push({ d: Math.hypot(kx - cam[0], kz - cam[2]), tex: tex.glow,
-      c: [kx, 1.25, kz], s: 1.6, a: 0.55, tint: [1, 0.78, 0.3] });
-    sprites.push({ d: Math.hypot(kx - cam[0], kz - cam[2]) - 0.01, tex: tex.key,
-      c: [kx, 1.25 + Math.sin(t * 2.6 + k.x) * 0.09, kz], s: 0.85, a: 1, tint: [1, 1, 1] });
+  for (const keyItem of keys) {
+    if (keyItem.taken) continue;
+    pushCell(tex.glow, keyItem.x + 0.5, keyItem.y + 0.5, 1.25, 1.6,
+      0.55, [1, 0.78, 0.3]);
+    pushCell(tex.key, keyItem.x + 0.5, keyItem.y + 0.5,
+      1.25 + Math.sin(clock * 2.6 + keyItem.x) * 0.09, 0.85, 1,
+      [1, 1, 1], -0.01);
   }
-  for (const c of coins) if (!c.taken) {
-    const [cx2, cz2] = cellToWorld(c.x + 0.5, c.y + 0.5);
-    sprites.push({ d: Math.hypot(cx2 - cam[0], cz2 - cam[2]), tex: tex.coin,
-      c: [cx2, 0.85 + Math.sin(t * 3 + c.x * 2) * 0.07, cz2], s: 0.5, a: 1, tint: [1, 1, 1] });
+  for (const coinItem of coins) {
+    if (coinItem.taken) continue;
+    pushCell(tex.coin, coinItem.x + 0.5, coinItem.y + 0.5,
+      0.85 + Math.sin(clock * 3 + coinItem.x * 2) * 0.07, 0.5, 1,
+      [1, 1, 1]);
   }
-  if (phantomKey) { // paler, colder glow than a real key — easy to miss
-    const [px, pz] = cellToWorld(phantomKey.x, phantomKey.y);
-    const flick = 0.75 + 0.25 * Math.sin(t * 7.3);
-    sprites.push({ d: Math.hypot(px - cam[0], pz - cam[2]), tex: tex.glow,
-      c: [px, 1.25, pz], s: 1.7, a: 0.5 * flick, tint: [0.85, 0.9, 1] });
-    sprites.push({ d: Math.hypot(px - cam[0], pz - cam[2]) - 0.01, tex: tex.key,
-      c: [px, 1.25 + Math.sin(t * 2.6) * 0.09, pz], s: 0.88, a: 0.92, tint: [0.82, 0.88, 1] });
+  if (phantomKey) {
+    // colder and paler than a real key: the tell, easy to miss
+    const coldFlicker = 0.75 + 0.25 * Math.sin(clock * 7.3);
+    pushCell(tex.glow, phantomKey.x, phantomKey.y, 1.25, 1.7,
+      0.5 * coldFlicker, [0.85, 0.9, 1]);
+    pushCell(tex.key, phantomKey.x, phantomKey.y,
+      1.25 + Math.sin(clock * 2.6) * 0.09, 0.88, 0.92,
+      [0.82, 0.88, 1], -0.01);
   }
   if (handprint) {
-    const [hx, hz] = cellToWorld(handprint.x, handprint.y);
-    sprites.push({ d: Math.hypot(hx - cam[0], hz - cam[2]) - 0.02, tex: tex.hand,
-      c: [hx, 1.35, hz], s: 0.82, a: 0.88, tint: [0.9, 0.82, 0.82] });
+    pushCell(tex.hand, handprint.x, handprint.y, 1.35, 0.82, 0.88,
+      [0.9, 0.82, 0.82], -0.02);
   }
-  for (const m of scratchMarks) { // fresh gouges shine, then darken
-    const [mx, mz] = cellToWorld(m.x, m.y);
-    const age = now() - m.bornAt;
-    const a = 0.95 * Math.min(1, age / 180) * Math.min(1, (14000 - age) / 3500);
-    if (a > 0.01) sprites.push({ d: Math.hypot(mx - cam[0], mz - cam[2]) - 0.02,
-      tex: tex.scratch, c: [mx, 1.42, mz], s: 0.95, a, tint: [1.7, 1.45, 1.45] });
-  }
-  if (wetWriting) { // characters seep through the stone, then fade back into it
-    const [wx, wz] = cellToWorld(wetWriting.x, wetWriting.y);
-    const age = (now() - wetWriting.bornAt) / 1000;
-    const total = Math.max(0.1, (wetWriting.until - wetWriting.bornAt) / 1000);
-    const seep = shotMode === 'writing' ? 1 : Math.min(1, age / 2.6);
-    const fade = Math.min(seep, Math.max(0, (total - age) / 1.6));
-    if (fade > 0.01) sprites.push({
-      d: Math.hypot(wx - cam[0], wz - cam[2]) - 0.03, tex: tex.writing,
-      c: [wx, 1.52, wz], s: 1.78, a: 0.98 * fade,
-      tint: [1.38, 1.08, 1.08] });
-  }
-  if (paperTrail) { // pale slips fluttering down against the rain
-    for (const s of paperTrail.slips) {
-      const fx2 = Math.sin(player.yaw), fz2 = Math.cos(player.yaw);
-      const wx = s.x + (s.sway || 0) * -fz2, wz = s.y + (s.sway || 0) * fx2;
-      const [px2, pz2] = cellToWorld(wx, wz);
-      const age = (now() - s.bornAt) / 1000;
-      const burn = Math.max(0, Math.min(1, (age - 9) / 3)); // green at the end
-      sprites.push({ d: Math.hypot(px2 - cam[0], pz2 - cam[2]) - 0.015,
-        tex: tex.paperMoney, c: [px2, s.h, pz2], s: 0.52,
-        a: s.counted ? 0.35 : 0.96,
-        tint: [0.94 - burn * 0.42, 0.90 + burn * 0.28, 0.80 - burn * 0.28] });
+  for (const mark of scratchMarks) {
+    const markAge = now() - mark.bornAt;
+    const markAlpha = 0.95 * Math.min(1, markAge / 180)
+      * Math.min(1, (14000 - markAge) / 3500);
+    if (markAlpha > 0.01) {
+      pushCell(tex.scratch, mark.x, mark.y, 1.42, 0.95, markAlpha,
+        [1.7, 1.45, 1.45], -0.02);
     }
   }
-  if (wallFace) { // the stone bulges further the longer you stare
-    const [wx2, wz2] = cellToWorld(wallFace.x, wallFace.y);
-    const age = (now() - wallFace.bornAt) / 1000;
-    const total = Math.max(0.1, (wallFace.until - wallFace.bornAt) / 1000);
-    const fade = shotMode === 'wallface' ? 1
-      : Math.min(Math.min(1, age / 1.4), Math.max(0, (total - age) / 1.6));
-    const press = shotMode === 'wallface' ? 0.78 : wallFace.press;
-    if (fade > 0.01) sprites.push({
-      d: Math.hypot(wx2 - cam[0], wz2 - cam[2]) - 0.03, tex: tex.wallFace,
-      c: [wx2, 1.5, wz2], s: 1.0 + press * 0.8, a: 0.97 * fade,
-      tint: [1.12 + press * 0.3, 1.06, 1.06] });
+  const timedFade = (bornAt, until, riseSecs, fallSecs, shotName) => {
+    if (shotMode === shotName) return 1;
+    const ageSecs = (now() - bornAt) / 1000;
+    const totalSecs = Math.max(0.1, (until - bornAt) / 1000);
+    return Math.min(Math.min(1, ageSecs / riseSecs),
+      Math.max(0, (totalSecs - ageSecs) / fallSecs));
+  };
+  if (wetWriting) {
+    const seepFade = timedFade(wetWriting.bornAt, wetWriting.until,
+      2.6, 1.6, 'writing');
+    if (seepFade > 0.01) {
+      pushCell(tex.writing, wetWriting.x, wetWriting.y, 1.52, 1.78,
+        0.98 * seepFade, [1.38, 1.08, 1.08], -0.03);
+    }
   }
-  if (ceilFace) { // she descends only while your eyes are raised
-    const [cx3, cz3] = cellToWorld(ceilFace.x, ceilFace.y);
-    const age = (now() - ceilFace.bornAt) / 1000;
-    const total = Math.max(0.1, (ceilFace.until - ceilFace.bornAt) / 1000);
-    const fade = shotMode === 'ceil' ? 1
-      : Math.min(Math.min(1, age / 1.2), Math.max(0, (total - age) / 1.6));
-    const drop = shotMode === 'ceil' ? 0.72 : ceilFace.drop;
-    if (fade > 0.01) sprites.push({
-      d: Math.hypot(cx3 - cam[0], cz3 - cam[2]) - 0.03, tex: tex.ceilFace,
-      c: [cx3, 2.72 - drop * 1.12, cz3], s: 1.52 + drop * 0.92,
-      a: 0.98 * fade, tint: [1.45 + drop * 0.3, 1.32, 1.32] });
+  if (paperTrail) {
+    for (const slip of paperTrail.slips) {
+      const swayX = slip.x + (slip.sway || 0) * -fwdZ;
+      const swayY = slip.y + (slip.sway || 0) * fwdX;
+      const slipAge = (now() - slip.bornAt) / 1000;
+      const burn = Math.max(0, Math.min(1, (slipAge - 9) / 3));
+      pushCell(tex.paperMoney, swayX, swayY, slip.h, 0.52,
+        slip.counted ? 0.35 : 0.96,
+        [0.94 - burn * 0.42, 0.90 + burn * 0.28, 0.80 - burn * 0.28],
+        -0.015);
+    }
   }
-  if (redShoes && state === 'play') { // a low red sheen on wet stone
-    const [sx2, sz2] = cellToWorld(redShoes.x, redShoes.y);
-    sprites.push({ d: Math.hypot(sx2 - cam[0], sz2 - cam[2]) - 0.01,
-      tex: tex.glow, c: [sx2, 0.20, sz2], s: 1.25,
-      a: redShoes.walking ? 0.34 : 0.22, tint: [1, 0.16, 0.14] });
+  if (wallFace) {
+    const wallFade = timedFade(wallFace.bornAt, wallFace.until,
+      1.4, 1.6, 'wallface');
+    const pressAmt = shotMode === 'wallface' ? 0.78 : wallFace.press;
+    if (wallFade > 0.01) {
+      pushCell(tex.wallFace, wallFace.x, wallFace.y, 1.5,
+        1.0 + pressAmt * 0.8, 0.97 * wallFade,
+        [1.12 + pressAmt * 0.3, 1.06, 1.06], -0.03);
+    }
+  }
+  if (ceilFace) {
+    const ceilFade = timedFade(ceilFace.bornAt, ceilFace.until,
+      1.2, 1.6, 'ceil');
+    const dropAmt = shotMode === 'ceil' ? 0.72 : ceilFace.drop;
+    if (ceilFade > 0.01) {
+      pushCell(tex.ceilFace, ceilFace.x, ceilFace.y,
+        2.72 - dropAmt * 1.12, 1.52 + dropAmt * 0.92, 0.98 * ceilFade,
+        [1.45 + dropAmt * 0.3, 1.32, 1.32], -0.03);
+    }
+  }
+  if (redShoes && state === 'play') {
+    pushCell(tex.glow, redShoes.x, redShoes.y, 0.20, 1.25,
+      redShoes.walking ? 0.34 : 0.22, [1, 0.16, 0.14], -0.01);
   }
   if (paperEffigy && state === 'play') {
-    // paper bride: body pinned by your gaze, head turning only in
-    // the seconds your eyes are elsewhere. Back and face crossfade
-    // through a narrow profile, offset to her turning side.
-    const [px3, pz3] = cellToWorld(paperEffigy.x, paperEffigy.y);
-    const age = paperEffigy.ageFor || 0;
-    const fade = shotMode === 'effigy' ? 1
-      : Math.min(1, age / 0.9) * Math.min(1, Math.max(0, (34 - age) / 2.2));
-    const hopY = Math.sin(Math.min(1, paperEffigy.hop || 0) * Math.PI) * 0.16;
-    const dist = Math.hypot(px3 - cam[0], pz3 - cam[2]);
-    const head = shotMode === 'effigy' ? 0.72 : paperEffigy.head;
-    const profile = 0.52 + 0.48 * Math.abs(head * 2 - 1);
-    const headDx = Math.sin(head * Math.PI) * 0.17 * paperEffigy.side;
-    sprites.push({ d: dist + 0.04, tex: tex.glow,
-      c: [px3, 1.18 + hopY, pz3], s: 2.7, a: 0.20 * fade,
+    // paper bride: gaze pins the body, the head turns unwatched;
+    // back and face crossfade through a narrow profile
+    const [effWX, effWZ] = cellToWorld(paperEffigy.x, paperEffigy.y);
+    const effAge = paperEffigy.ageFor || 0;
+    const effFade = shotMode === 'effigy' ? 1
+      : Math.min(1, effAge / 0.9)
+        * Math.min(1, Math.max(0, (34 - effAge) / 2.2));
+    const hopLift = Math.sin(Math.min(1, paperEffigy.hop || 0)
+      * Math.PI) * 0.16;
+    const effDist = distTo(effWX, effWZ);
+    const headTurn = shotMode === 'effigy' ? 0.72 : paperEffigy.head;
+    const profileW = 0.52 + 0.48 * Math.abs(headTurn * 2 - 1);
+    const headShift = Math.sin(headTurn * Math.PI) * 0.17
+      * paperEffigy.side;
+    queue.push({ d: effDist + 0.04, tex: tex.glow,
+      c: [effWX, 1.18 + hopLift, effWZ], s: 2.7, a: 0.20 * effFade,
       tint: [1, 0.24, 0.20] });
-    sprites.push({ d: dist, tex: tex.effigyBody,
-      c: [px3, 1.12 + hopY, pz3], s: 2.38, a: 0.98 * fade,
-      tint: [1.28, 1.14, 1.04] });
-    if (head < 0.98) sprites.push({ d: dist - 0.015, tex: tex.effigyHeadBack,
-      c: [px3, 2.20 + hopY, pz3], s: 0.82, a: 0.98 * fade * (1 - head),
-      tint: [1.18, 1.10, 1.04], opts: { w: profile, dx: headDx } });
-    if (head > 0.02) sprites.push({ d: dist - 0.02, tex: tex.effigyHeadFace,
-      c: [px3, 2.20 + hopY, pz3], s: 0.82, a: 0.99 * fade * head,
-      tint: [1.34 + head * 0.18, 1.12, 1.06],
-      opts: { w: profile, dx: headDx } });
+    queue.push({ d: effDist, tex: tex.effigyBody,
+      c: [effWX, 1.04 + hopLift, effWZ], s: 2.18, a: 0.98 * effFade,
+      tint: [0.94, 0.86, 0.80], opts: { w: 0.84, h: 1.04, flipY: true } });
+    if (headTurn < 0.98) {
+      queue.push({ d: effDist - 0.015, tex: tex.effigyHeadBack,
+        c: [effWX, 2.28 + hopLift, effWZ], s: 1.06,
+        a: 0.98 * effFade * (1 - headTurn), tint: [1.02, 0.96, 0.92],
+        opts: { w: profileW, dx: headShift, flipY: true } });
+    }
+    if (headTurn > 0.02) {
+      queue.push({ d: effDist - 0.02, tex: tex.effigyHeadFace,
+        c: [effWX, 2.28 + hopLift, effWZ], s: 1.06,
+        a: 0.99 * effFade * headTurn,
+        tint: [1.16 + headTurn * 0.16, 1.00, 0.94],
+        opts: { w: profileW, dx: headShift, flipY: true } });
+    }
   }
-  sprites.push({ d: Math.hypot(ex - cam[0], ez - cam[2]), tex: tex.portal,
-    c: [ex, 1.45, ez], s: 1.85, a: open ? 0.95 : 0.45,
-    tint: open ? [1.15, 0.82, 0.55] : [0.55, 0.42, 0.38] });
-  // moon
-  sprites.push({ d: 999, tex: tex.glow, c: [cam[0] - 40, 46, cam[2] - 70], s: 17, a: 0.8, tint: [0.82, 0.88, 1] });
-  sprites.sort((a, b) => b.d - a.d);
-  for (const s of sprites) drawSprite(s.tex, s.c, s.s, vp, cam, s.a, s.tint, s.opts);
-  // her prints surface wet, shine a moment, then the rain takes them
-  for (const p of footprints) {
-    const age = now() - p.bornAt;
-    const alpha = 0.88 * Math.min(1, age / 260) * Math.min(1, (15000 - age) / 3000);
-    if (alpha > 0.01) drawFloorPrint(p, vp, cam, alpha);
+  pushSprite(tex.portal, [exitWX, 1.45, exitWZ], 1.85,
+    portalOpen ? 0.95 : 0.45,
+    portalOpen ? [1.15, 0.82, 0.55] : [0.55, 0.42, 0.38]);
+  // the moon, far enough to sort first and glow through the rain
+  queue.push({ d: 999, tex: tex.glow,
+    c: [camPos[0] - 40, 46, camPos[2] - 70], s: 17, a: 0.8,
+    tint: [0.82, 0.88, 1] });
+  queue.sort((a, b) => b.d - a.d);
+  for (const item of queue) {
+    drawSprite(item.tex, item.c, item.s, vpM, camPos, item.a,
+      item.tint, item.opts);
   }
-  if (puddleFace) drawPuddleFaceQuad(vp, cam);
-  if (redShoes && state === 'play') drawRedShoesQuad(vp, cam);
-  if (splashRings.length) drawSplashRings(vp, cam);
-  drawRain(vp, cam, shotMode ? 0 : dt);
+  for (const print of footprints) {
+    const printAge = now() - print.bornAt;
+    const printAlpha = 0.88 * Math.min(1, printAge / 260)
+      * Math.min(1, (15000 - printAge) / 3000);
+    if (printAlpha > 0.01) drawFloorPrint(print, vpM, camPos, printAlpha);
+  }
+  if (puddleFace) drawPuddleFaceQuad(vpM, camPos);
+  if (redShoes && state === 'play') drawRedShoesQuad(vpM, camPos);
+  if (splashRings.length) drawSplashRings(vpM, camPos);
+  drawRain(vpM, camPos, shotMode ? 0 : dt);
   gl.depthMask(true);
   gl.disable(gl.BLEND);
-  drawHud(t);
+  drawHud(clock);
 }
 
 // ---------- HUD overlay (2D canvas above the WebGL scene) ----------
-function fmtTime(s) {
-  const m = Math.floor(s / 60);
-  return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
+function fmtTime(totalSecs) {
+  const mins = Math.floor(totalSecs / 60);
+  const secs = String(Math.floor(totalSecs % 60)).padStart(2, '0');
+  const tenths = Math.floor((totalSecs % 1) * 10);
+  return `${mins}:${secs}.${tenths}`;
 }
 function roundRect(x, y, w, h, r) {
   hctx.beginPath();
-  hctx.moveTo(x + r, y); hctx.arcTo(x + w, y, x + w, y + h, r);
-  hctx.arcTo(x + w, y + h, x, y + h, r); hctx.arcTo(x, y + h, x, y, r);
-  hctx.arcTo(x, y, x + w, y, r); hctx.closePath();
+  hctx.moveTo(x + r, y);
+  hctx.arcTo(x + w, y, x + w, y + h, r);
+  hctx.arcTo(x + w, y + h, x, y + h, r);
+  hctx.arcTo(x, y + h, x, y, r);
+  hctx.arcTo(x, y, x + w, y, r);
+  hctx.closePath();
 }
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
 function drawHud(t) {
   hctx.clearRect(0, 0, W, H);
-  // vignette + danger pulse + red flash
-  const pDist = monsters.length ? nearestMonsterDist() : 99;
-  const danger = state === 'scare' ? 1 : Math.max(0, 1 - pDist / 6);
-  const vig = hctx.createRadialGradient(W/2, H/2, H * 0.34, W/2, H/2, H * 0.92);
-  vig.addColorStop(0, 'rgba(0,0,0,0)');
-  vig.addColorStop(1, `rgba(0,0,3,${0.62 + danger * 0.25 + (1 - lanternLevel * stillDim) * 0.13})`);
-  hctx.fillStyle = vig; hctx.fillRect(0, 0, W, H);
+  const midX = W / 2;
+  const midY = H / 2;
+  const wash = (style) => { hctx.fillStyle = style; hctx.fillRect(0, 0, W, H); };
+  const radialWash = (innerR, outerR, stops) => {
+    const grad = hctx.createRadialGradient(midX, midY, innerR,
+      midX, midY, outerR);
+    for (const [at, colour] of stops) grad.addColorStop(at, colour);
+    wash(grad);
+  };
+
+  // vignette deepens as she nears and as the lantern dies
+  const nearDist = monsters.length ? nearestMonsterDist() : 99;
+  const danger = state === 'scare' ? 1 : Math.max(0, 1 - nearDist / 6);
+  const vigAlpha = 0.62 + danger * 0.25
+    + (1 - lanternLevel * stillDim) * 0.13;
+  radialWash(H * 0.34, H * 0.92,
+    [[0, 'rgba(0,0,0,0)'], [1, `rgba(0,0,3,${vigAlpha})`]]);
   if (danger > 0.25 && state === 'play') {
     const pulse = 0.10 + 0.10 * Math.sin(t * (4 + danger * 7));
-    const rg = hctx.createRadialGradient(W/2, H/2, H * 0.30, W/2, H/2, H * 0.85);
-    rg.addColorStop(0, 'rgba(160,10,10,0)');
-    rg.addColorStop(1, `rgba(160,10,10,${pulse * danger})`);
-    hctx.fillStyle = rg; hctx.fillRect(0, 0, W, H);
+    radialWash(H * 0.30, H * 0.85,
+      [[0, 'rgba(160,10,10,0)'],
+        [1, `rgba(160,10,10,${pulse * danger})`]]);
   }
-  if (redFlash > 0.01) {
-    hctx.fillStyle = `rgba(190,16,16,${redFlash * 0.38})`;
-    hctx.fillRect(0, 0, W, H);
-  }
-  if (lightning > 0.01) {
-    hctx.fillStyle = `rgba(205,220,255,${lightning * 0.12})`;
-    hctx.fillRect(0, 0, W, H);
-  }
-  // the paper press: her palm flattens inside the lantern glow,
-  // fingers spread against the paper, then drags down leaving
-  // five wet streaks. The light dips where her hand blocks it.
+  if (redFlash > 0.01) wash(`rgba(190,16,16,${redFlash * 0.38})`);
+  if (lightning > 0.01) wash(`rgba(205,220,255,${lightning * 0.12})`);
+
+  // her palm flattening inside the lantern paper, dragging down
   if (paperPress && state === 'play' && !thirdPerson) {
-    const age = (now() - paperPress.bornAt) / 1000;
-    const total = Math.max(0.1, (paperPress.until - paperPress.bornAt) / 1000);
-    const u = shotMode === 'press' ? 0.72 : Math.min(1, age / total);
-    const pressIn = shotMode === 'press' ? 1 : Math.min(1, age / 1.1);
-    const drag = Math.max(0, Math.min(1, (u - 0.52) / 0.42));
-    const fade = Math.min(pressIn, 1 - Math.max(0, (u - 0.9) / 0.1));
-    const swayP = Math.sin(bobPhase) * 5;
-    const hx = W / 2 + paperPress.side * W * 0.23 + swayP;
-    const hy = H * 0.40 + drag * H * 0.30;
-    const sc = (0.68 + pressIn * 0.24) * (H / 800);
-    pressDraw = { hx, hy, sc, fade, u, drag, W, H };
-    // warm paper glow she is silhouetted against
-    const pg = hctx.createRadialGradient(hx, hy, 10, hx, hy, 300 * sc);
-    pg.addColorStop(0, `rgba(255,186,92,${0.58 * fade})`);
-    pg.addColorStop(0.55, `rgba(224,128,48,${0.30 * fade})`);
-    pg.addColorStop(1, 'rgba(214,120,44,0)');
-    hctx.fillStyle = pg;
-    hctx.beginPath(); hctx.ellipse(hx, hy, 300 * sc, 340 * sc, 0, 0, 7); hctx.fill();
-    // wet streaks the nails have already dragged
-    if (drag > 0.02) {
+    const pressAge = (now() - paperPress.bornAt) / 1000;
+    const pressTotal = Math.max(0.1,
+      (paperPress.until - paperPress.bornAt) / 1000);
+    const u = shotMode === 'press' ? 0.72
+      : Math.min(1, pressAge / pressTotal);
+    const pressIn = shotMode === 'press' ? 1
+      : Math.min(1, pressAge / 1.1);
+    const dragAmt = clamp01((u - 0.52) / 0.42);
+    const pressFade = Math.min(pressIn,
+      1 - Math.max(0, (u - 0.9) / 0.1));
+    const palmX = midX + paperPress.side * W * 0.23
+      + Math.sin(bobPhase) * 5;
+    const palmY = H * 0.40 + dragAmt * H * 0.30;
+    const palmScale = (0.68 + pressIn * 0.24) * (H / 800);
+    pressDraw = { hx: palmX, hy: palmY, sc: palmScale,
+      fade: pressFade, u, drag: dragAmt, W, H };
+    const paperGlow = hctx.createRadialGradient(palmX, palmY, 10,
+      palmX, palmY, 300 * palmScale);
+    paperGlow.addColorStop(0, `rgba(255,186,92,${0.58 * pressFade})`);
+    paperGlow.addColorStop(0.55, `rgba(224,128,48,${0.30 * pressFade})`);
+    paperGlow.addColorStop(1, 'rgba(214,120,44,0)');
+    hctx.fillStyle = paperGlow;
+    hctx.beginPath();
+    hctx.ellipse(palmX, palmY, 300 * palmScale, 340 * palmScale,
+      0, 0, 7);
+    hctx.fill();
+    if (dragAmt > 0.02) {
+      // five wet streaks the nails have already dragged
       hctx.lineCap = 'round';
+      const fingerTops = [78, 108, 128, 108, 78];
       for (let f = 0; f < 5; f++) {
-        const fx2 = hx + (f - 2) * 52 * sc * paperPress.side;
-        const topY = H * 0.40 - (f === 2 ? 128 : f === 1 || f === 3 ? 108 : 78) * sc;
-        hctx.strokeStyle = `rgba(24,10,12,${0.55 * fade})`;
-        hctx.lineWidth = 7 * sc;
-        hctx.beginPath(); hctx.moveTo(fx2, topY);
-        hctx.quadraticCurveTo(fx2 + paperPress.side * 8 * sc, (topY + hy) / 2,
-          fx2, hy - (f === 2 ? 150 : 120) * sc);
+        const streakX = palmX + (f - 2) * 52 * palmScale
+          * paperPress.side;
+        const streakTop = H * 0.40 - fingerTops[f] * palmScale;
+        const streakFoot = palmY - (f === 2 ? 150 : 120) * palmScale;
+        hctx.strokeStyle = `rgba(24,10,12,${0.55 * pressFade})`;
+        hctx.lineWidth = 7 * palmScale;
+        hctx.beginPath();
+        hctx.moveTo(streakX, streakTop);
+        hctx.quadraticCurveTo(
+          streakX + paperPress.side * 8 * palmScale,
+          (streakTop + palmY) / 2, streakX, streakFoot);
         hctx.stroke();
-        hctx.strokeStyle = `rgba(150,24,24,${0.35 * fade})`;
-        hctx.lineWidth = 2.4 * sc;
-        hctx.beginPath(); hctx.moveTo(fx2 + 3 * sc, topY);
-        hctx.lineTo(fx2 + 3 * sc, hy - (f === 2 ? 150 : 120) * sc);
+        hctx.strokeStyle = `rgba(150,24,24,${0.35 * pressFade})`;
+        hctx.lineWidth = 2.4 * palmScale;
+        hctx.beginPath();
+        hctx.moveTo(streakX + 3 * palmScale, streakTop);
+        hctx.lineTo(streakX + 3 * palmScale, streakFoot);
         hctx.stroke();
       }
     }
-    // the palm itself: dark, backlit, too many joints in the fingers
     hctx.save();
-    hctx.translate(hx, hy); hctx.rotate(paperPress.side * (0.10 + drag * 0.14));
-    hctx.fillStyle = `rgba(18,12,14,${0.92 * fade})`;
-    hctx.beginPath(); // palm
-    hctx.ellipse(0, 34 * sc, 80 * sc, 108 * sc, 0, 0, 7); hctx.fill();
-    hctx.strokeStyle = `rgba(255,190,110,${0.65 * fade})`;
-    hctx.lineWidth = 3 * sc; hctx.stroke(); // lantern rim-light on skin
-    hctx.beginPath(); // wrist trailing off the paper edge
-    hctx.moveTo(-62 * sc, 110 * sc); hctx.lineTo(58 * sc, 110 * sc);
-    hctx.lineTo(84 * sc, 300 * sc); hctx.lineTo(-92 * sc, 300 * sc);
-    hctx.closePath(); hctx.fill();
+    hctx.translate(palmX, palmY);
+    hctx.rotate(paperPress.side * (0.10 + dragAmt * 0.14));
+    const skinTone = `rgba(18,12,14,${0.92 * pressFade})`;
+    hctx.fillStyle = skinTone;
+    hctx.beginPath();
+    hctx.ellipse(0, 34 * palmScale, 80 * palmScale, 108 * palmScale,
+      0, 0, 7);
+    hctx.fill();
+    hctx.strokeStyle = `rgba(255,190,110,${0.65 * pressFade})`;
+    hctx.lineWidth = 3 * palmScale;
+    hctx.stroke();
+    hctx.beginPath();
+    hctx.moveTo(-62 * palmScale, 110 * palmScale);
+    hctx.lineTo(58 * palmScale, 110 * palmScale);
+    hctx.lineTo(84 * palmScale, 300 * palmScale);
+    hctx.lineTo(-92 * palmScale, 300 * palmScale);
+    hctx.closePath();
+    hctx.fill();
     hctx.lineCap = 'round';
-    const fingers = [ // [x, len, spread, width]
-      [-118, 128, -0.62, 30], [-66, 196, -0.24, 34], [-8, 224, -0.03, 36],
-      [52, 198, 0.20, 33], [104, 142, 0.48, 29]];
-    for (const [fx3, len, spread, wid] of fingers) {
-      const bx2 = fx3 * sc * paperPress.side, by2 = -52 * sc;
-      const tipX = bx2 + Math.sin(spread) * len * sc * paperPress.side;
-      const tipY = by2 - Math.cos(spread) * len * sc + drag * 26 * sc;
-      hctx.strokeStyle = `rgba(18,12,14,${0.92 * fade})`;
-      // three tapering segments: knuckle, middle, claw tip
-      const mx = bx2 + (tipX - bx2) * 0.45, my = by2 + (tipY - by2) * 0.48;
-      const nx = bx2 + (tipX - bx2) * 0.78, ny = by2 + (tipY - by2) * 0.80;
-      hctx.lineWidth = wid * sc;
-      hctx.beginPath(); hctx.moveTo(bx2, by2); hctx.lineTo(mx, my); hctx.stroke();
-      hctx.lineWidth = wid * 0.76 * sc;
-      hctx.beginPath(); hctx.moveTo(mx, my); hctx.lineTo(nx, ny); hctx.stroke();
-      hctx.lineWidth = wid * 0.50 * sc;
-      hctx.beginPath(); hctx.moveTo(nx, ny); hctx.lineTo(tipX, tipY); hctx.stroke();
-      // nail: pale crescent at each fingertip, pressed white
-      hctx.fillStyle = `rgba(198,168,146,${0.55 * fade})`;
+    const fingerSpecs = [
+      [-118, 128, -0.62, 30], [-66, 196, -0.24, 34],
+      [-8, 224, -0.03, 36], [52, 198, 0.20, 33], [104, 142, 0.48, 29],
+    ];
+    for (const [baseOff, fingerLen, spread, fingerW] of fingerSpecs) {
+      const baseX = baseOff * palmScale * paperPress.side;
+      const baseY = -52 * palmScale;
+      const tipX = baseX + Math.sin(spread) * fingerLen * palmScale
+        * paperPress.side;
+      const tipY = baseY - Math.cos(spread) * fingerLen * palmScale
+        + dragAmt * 26 * palmScale;
+      const joint1 = [baseX + (tipX - baseX) * 0.45,
+        baseY + (tipY - baseY) * 0.48];
+      const joint2 = [baseX + (tipX - baseX) * 0.78,
+        baseY + (tipY - baseY) * 0.80];
+      hctx.strokeStyle = skinTone;
+      const segments = [
+        [[baseX, baseY], joint1, 1],
+        [joint1, joint2, 0.76],
+        [joint2, [tipX, tipY], 0.50],
+      ];
+      for (const [[sx, sy], [ex2, ey2], taper] of segments) {
+        hctx.lineWidth = fingerW * taper * palmScale;
+        hctx.beginPath();
+        hctx.moveTo(sx, sy);
+        hctx.lineTo(ex2, ey2);
+        hctx.stroke();
+      }
+      hctx.fillStyle = `rgba(198,168,146,${0.55 * pressFade})`;
       hctx.beginPath();
-      hctx.ellipse(tipX, tipY - 6 * sc, 7 * sc, 12 * sc, spread, 0, 7);
+      hctx.ellipse(tipX, tipY - 6 * palmScale, 7 * palmScale,
+        12 * palmScale, spread, 0, 7);
       hctx.fill();
     }
-    // paper fibres whiten where the palm strains hardest
-    const strain = hctx.createRadialGradient(0, 10 * sc, 4, 0, 10 * sc, 130 * sc);
-    strain.addColorStop(0, `rgba(255,226,170,${0.20 * fade * pressIn})`);
-    strain.addColorStop(1, 'rgba(255,226,170,0)');
-    hctx.fillStyle = strain;
-    hctx.beginPath(); hctx.ellipse(0, 10 * sc, 150 * sc, 170 * sc, 0, 0, 7); hctx.fill();
+    const strainGlow = hctx.createRadialGradient(0, 10 * palmScale, 4,
+      0, 10 * palmScale, 130 * palmScale);
+    strainGlow.addColorStop(0,
+      `rgba(255,226,170,${0.20 * pressFade * pressIn})`);
+    strainGlow.addColorStop(1, 'rgba(255,226,170,0)');
+    hctx.fillStyle = strainGlow;
+    hctx.beginPath();
+    hctx.ellipse(0, 10 * palmScale, 150 * palmScale, 170 * palmScale,
+      0, 0, 7);
+    hctx.fill();
     hctx.restore();
   }
-  // the second shadow on the wet ground: yours is implied by the
-  // lantern light; hers slides in beside it, too long, arms raised
-  // jiangshi-stiff, head slowly turning toward where your head is.
-  // It grows closer the longer you refuse to look.
+
+  // the second shadow: hers, beside yours, head turning toward you
   if (secondShadow && state === 'play' && !thirdPerson) {
-    const age = (now() - secondShadow.bornAt) / 1000;
-    const total = Math.max(0.1, (secondShadow.until - secondShadow.bornAt) / 1000);
-    const fadeIn = Math.min(1, age / 1.6);
-    const fadeOut = Math.min(1, Math.max(0, (total - age) / 1.1));
-    const grow = 0.72 + Math.min(1, age / total) * 0.55; // she closes in
-    const a = 0.88 * fadeIn * fadeOut * Math.max(0.35, lanternLevel);
-    const swayS = Math.sin(bobPhase) * 6;
-    const bx = W / 2 + secondShadow.side * W * 0.14 + swayS;
-    const by = H + 26; // feet below frame: she stands beside you
-    const hgt = H * 0.58 * grow, wid = 98 * grow;
-    const lean = secondShadow.side * -0.16; // toward you
-    const headTilt = Math.min(1, Math.max(0, (age - 1.8) / 2.6)) * -secondShadow.side * 0.5;
+    const shAge = (now() - secondShadow.bornAt) / 1000;
+    const shTotal = Math.max(0.1,
+      (secondShadow.until - secondShadow.bornAt) / 1000);
+    const shIn = Math.min(1, shAge / 1.6);
+    const shOut = Math.min(1, Math.max(0, (shTotal - shAge) / 1.1));
+    const shGrow = 0.72 + Math.min(1, shAge / shTotal) * 0.55;
+    const shAlpha = 0.88 * shIn * shOut * Math.max(0.35, lanternLevel);
+    const shX = midX + secondShadow.side * W * 0.14
+      + Math.sin(bobPhase) * 6;
+    const shH = H * 0.58 * shGrow;
+    const shW = 98 * shGrow;
+    const headTurnAmt = clamp01((shAge - 1.8) / 2.6)
+      * -secondShadow.side * 0.5;
     hctx.save();
-    hctx.translate(bx, by); hctx.rotate(lean);
-    hctx.fillStyle = `rgba(16,20,36,${a})`;
-    // robe: long tapered body, wider at the hem, wet-ground stretch
+    hctx.translate(shX, H + 26);
+    hctx.rotate(secondShadow.side * -0.16);
+    const shadowTone = `rgba(16,20,36,${shAlpha})`;
+    hctx.fillStyle = shadowTone;
     hctx.beginPath();
-    hctx.moveTo(-wid * 0.42, -hgt * 0.86);
-    hctx.quadraticCurveTo(-wid * 0.95, -hgt * 0.34, -wid * 1.15, 0);
-    hctx.lineTo(wid * 1.15, 0);
-    hctx.quadraticCurveTo(wid * 0.95, -hgt * 0.34, wid * 0.42, -hgt * 0.86);
-    hctx.closePath(); hctx.fill();
-    hctx.strokeStyle = `rgba(165,190,235,${0.55 * fadeIn * fadeOut})`;
-    hctx.lineWidth = 2.2; hctx.stroke(); // lantern rim-light: she is solid
-    // stiff raised arms, reaching forward past the frame edge
-    hctx.strokeStyle = `rgba(16,20,36,${a})`; hctx.lineCap = 'round';
-    hctx.lineWidth = wid * 0.30;
-    for (const s of [-1, 1]) {
+    hctx.moveTo(-shW * 0.42, -shH * 0.86);
+    hctx.quadraticCurveTo(-shW * 0.95, -shH * 0.34, -shW * 1.15, 0);
+    hctx.lineTo(shW * 1.15, 0);
+    hctx.quadraticCurveTo(shW * 0.95, -shH * 0.34, shW * 0.42,
+      -shH * 0.86);
+    hctx.closePath();
+    hctx.fill();
+    hctx.strokeStyle = `rgba(165,190,235,${0.55 * shIn * shOut})`;
+    hctx.lineWidth = 2.2;
+    hctx.stroke();
+    hctx.strokeStyle = shadowTone;
+    hctx.lineCap = 'round';
+    for (const sideSign of [-1, 1]) {
+      hctx.lineWidth = shW * 0.30;
       hctx.beginPath();
-      hctx.moveTo(s * wid * 0.38, -hgt * 0.80);
-      hctx.lineTo(s * wid * 0.62, -hgt * 0.97);
+      hctx.moveTo(sideSign * shW * 0.38, -shH * 0.80);
+      hctx.lineTo(sideSign * shW * 0.62, -shH * 0.97);
       hctx.stroke();
-      // claw fingers
-      hctx.lineWidth = wid * 0.09;
-      for (const f of [-0.16, 0, 0.16]) {
+      hctx.lineWidth = shW * 0.09;
+      for (const clawOff of [-0.16, 0, 0.16]) {
         hctx.beginPath();
-        hctx.moveTo(s * wid * 0.62, -hgt * 0.97);
-        hctx.lineTo(s * wid * (0.62 + f), -hgt * 1.04);
+        hctx.moveTo(sideSign * shW * 0.62, -shH * 0.97);
+        hctx.lineTo(sideSign * shW * (0.62 + clawOff), -shH * 1.04);
         hctx.stroke();
       }
-      hctx.lineWidth = wid * 0.30;
     }
-    // head with long hair, turning toward you; two ember eyes
     hctx.save();
-    hctx.translate(0, -hgt * 0.93); hctx.rotate(headTilt);
-    hctx.fillStyle = `rgba(16,20,36,${a})`;
-    hctx.beginPath(); hctx.ellipse(0, 0, wid * 0.34, wid * 0.44, 0, 0, 7); hctx.fill();
-    hctx.beginPath(); // hair curtain down both sides
-    hctx.moveTo(-wid * 0.36, -wid * 0.2);
-    hctx.quadraticCurveTo(-wid * 0.55, wid * 1.5, -wid * 0.30, wid * 2.1);
-    hctx.lineTo(wid * 0.30, wid * 2.1);
-    hctx.quadraticCurveTo(wid * 0.55, wid * 1.5, wid * 0.36, -wid * 0.2);
-    hctx.closePath(); hctx.fill();
-    if (age > 2.6) { // eyes open once the head has turned
-      const ea = Math.min(1, (age - 2.6) / 0.8) * fadeOut;
-      hctx.fillStyle = `rgba(255,42,42,${0.9 * ea})`;
-      for (const s of [-1, 1]) {
+    hctx.translate(0, -shH * 0.93);
+    hctx.rotate(headTurnAmt);
+    hctx.fillStyle = shadowTone;
+    hctx.beginPath();
+    hctx.ellipse(0, 0, shW * 0.34, shW * 0.44, 0, 0, 7);
+    hctx.fill();
+    hctx.beginPath();
+    hctx.moveTo(-shW * 0.36, -shW * 0.2);
+    hctx.quadraticCurveTo(-shW * 0.55, shW * 1.5, -shW * 0.30,
+      shW * 2.1);
+    hctx.lineTo(shW * 0.30, shW * 2.1);
+    hctx.quadraticCurveTo(shW * 0.55, shW * 1.5, shW * 0.36,
+      -shW * 0.2);
+    hctx.closePath();
+    hctx.fill();
+    if (shAge > 2.6) {
+      const eyeAlpha = Math.min(1, (shAge - 2.6) / 0.8) * shOut;
+      hctx.fillStyle = `rgba(255,42,42,${0.9 * eyeAlpha})`;
+      for (const sideSign of [-1, 1]) {
         hctx.beginPath();
-        hctx.ellipse(s * wid * 0.13, -wid * 0.04, wid * 0.065, wid * 0.10, 0, 0, 7);
+        hctx.ellipse(sideSign * shW * 0.13, -shW * 0.04,
+          shW * 0.065, shW * 0.10, 0, 0, 7);
         hctx.fill();
       }
     }
     hctx.restore();
     hctx.restore();
   }
+
   // held lantern, bottom-right, swaying with your stride
   if (state === 'play' || state === 'scare') {
-    const lampLevel = lanternLevel * stillDim; // HUD dies with the world light
-    const sway = Math.sin(bobPhase) * 9;
-    const lx = W - 128 + sway, ly = H - 118 + Math.abs(Math.cos(bobPhase)) * 7;
-    // HUD flame, world light and whisper all read the same lampLevel
-    const lg = hctx.createRadialGradient(lx, ly, 4, lx, ly, 150);
-    const fg = flameMix > 0.45; // HUD flame matches the world light
-    lg.addColorStop(0, fg ? `rgba(110,255,150,${0.50 * lampLevel})`
+    const lampLevel = lanternLevel * stillDim;
+    const swayAmt = Math.sin(bobPhase) * 9;
+    const lampX = W - 128 + swayAmt;
+    const lampY = H - 118 + Math.abs(Math.cos(bobPhase)) * 7;
+    const corpseFlame = flameMix > 0.45;
+    const halo = hctx.createRadialGradient(lampX, lampY, 4,
+      lampX, lampY, 150);
+    halo.addColorStop(0, corpseFlame
+      ? `rgba(110,255,150,${0.50 * lampLevel})`
       : `rgba(255,196,90,${0.50 * lampLevel})`);
-    lg.addColorStop(1, fg ? 'rgba(60,255,130,0)' : 'rgba(255,170,60,0)');
-    hctx.fillStyle = lg; hctx.fillRect(lx - 150, ly - 150, 300, 300);
-    // paper lantern, not an icon: tapered ribs, caps, tassel, flame
-    const lw = 30, lh = 46;
-    const bodyGrad = hctx.createRadialGradient(lx, ly, 2, lx, ly, lw + 14);
+    halo.addColorStop(1, corpseFlame
+      ? 'rgba(60,255,130,0)' : 'rgba(255,170,60,0)');
+    hctx.fillStyle = halo;
+    hctx.fillRect(lampX - 150, lampY - 150, 300, 300);
+    const lampW = 30;
+    const lampH = 46;
+    const bodyGrad = hctx.createRadialGradient(lampX, lampY, 2,
+      lampX, lampY, lampW + 14);
     if (lampLevel > 0.28) {
-      bodyGrad.addColorStop(0, fg ? `rgba(190,255,205,${0.95 * lampLevel})`
+      bodyGrad.addColorStop(0, corpseFlame
+        ? `rgba(190,255,205,${0.95 * lampLevel})`
         : `rgba(255,214,140,${0.95 * lampLevel})`);
-      bodyGrad.addColorStop(0.55, fg ? `rgba(52,190,95,${0.88 * lampLevel})`
+      bodyGrad.addColorStop(0.55, corpseFlame
+        ? `rgba(52,190,95,${0.88 * lampLevel})`
         : `rgba(214,138,52,${0.88 * lampLevel})`);
       bodyGrad.addColorStop(1, 'rgba(110,52,20,0.92)');
     } else {
@@ -4067,206 +4155,319 @@ function drawHud(t) {
       bodyGrad.addColorStop(1, 'rgba(16,14,14,0.95)');
     }
     hctx.fillStyle = bodyGrad;
-    hctx.beginPath(); hctx.ellipse(lx, ly, lw, lh, 0, 0, 7); hctx.fill();
-    hctx.strokeStyle = 'rgba(70,34,16,0.75)'; hctx.lineWidth = 1.6;
-    for (const f of [-0.72, -0.38, 0, 0.38, 0.72]) { // ribs
+    hctx.beginPath();
+    hctx.ellipse(lampX, lampY, lampW, lampH, 0, 0, 7);
+    hctx.fill();
+    hctx.strokeStyle = 'rgba(70,34,16,0.75)';
+    hctx.lineWidth = 1.6;
+    for (const ribOff of [-0.72, -0.38, 0, 0.38, 0.72]) {
       hctx.beginPath();
-      hctx.ellipse(lx + f * lw * 0.55, ly, lw * (1 - Math.abs(f) * 0.55), lh, 0, 0, 7);
+      hctx.ellipse(lampX + ribOff * lampW * 0.55, lampY,
+        lampW * (1 - Math.abs(ribOff) * 0.55), lampH, 0, 0, 7);
       hctx.stroke();
     }
-    if (lampLevel > 0.28) { // flame, leaning with the sway
-      const fl = Math.sin(t * 13) * 3;
+    if (lampLevel > 0.28) {
+      const flameLean = Math.sin(t * 13) * 3;
       hctx.fillStyle = 'rgba(255,240,200,0.95)';
-      hctx.beginPath(); hctx.ellipse(lx + fl, ly + 6, 6, 13 + Math.sin(t * 17) * 2, fl * 0.03, 0, 7); hctx.fill();
-    } else { // dead glass, one ember, smoke
-      hctx.fillStyle = '#ff5a2e';
-      hctx.beginPath(); hctx.arc(lx, ly + 16, 3.2, 0, 7); hctx.fill();
-      hctx.strokeStyle = 'rgba(180,190,215,0.55)'; hctx.lineWidth = 2.5;
       hctx.beginPath();
-      hctx.moveTo(lx, ly - lh - 6);
-      hctx.bezierCurveTo(lx - 12, ly - lh - 30, lx + 14, ly - lh - 46, lx - 4, ly - lh - 68);
+      hctx.ellipse(lampX + flameLean, lampY + 6, 6,
+        13 + Math.sin(t * 17) * 2, flameLean * 0.03, 0, 7);
+      hctx.fill();
+    } else {
+      hctx.fillStyle = '#ff5a2e';
+      hctx.beginPath();
+      hctx.arc(lampX, lampY + 16, 3.2, 0, 7);
+      hctx.fill();
+      hctx.strokeStyle = 'rgba(180,190,215,0.55)';
+      hctx.lineWidth = 2.5;
+      hctx.beginPath();
+      hctx.moveTo(lampX, lampY - lampH - 6);
+      hctx.bezierCurveTo(lampX - 12, lampY - lampH - 30,
+        lampX + 14, lampY - lampH - 46, lampX - 4, lampY - lampH - 68);
       hctx.stroke();
     }
-    hctx.fillStyle = '#241a12'; // caps + handle + tassel
-    hctx.fillRect(lx - 13, ly - lh - 7, 26, 8);
-    hctx.fillRect(lx - 13, ly + lh - 1, 26, 8);
-    hctx.strokeStyle = '#17110c'; hctx.lineWidth = 4;
-    hctx.beginPath(); hctx.arc(lx, ly - lh - 8, 16, Math.PI, 0); hctx.stroke();
-    hctx.strokeStyle = 'rgba(150,30,26,0.9)'; hctx.lineWidth = 2.4;
-    for (const dx of [-6, 0, 6]) {
-      hctx.beginPath(); hctx.moveTo(lx + dx, ly + lh + 7);
-      hctx.lineTo(lx + dx + sway * 0.35, ly + lh + 30); hctx.stroke();
+    hctx.fillStyle = '#241a12';
+    hctx.fillRect(lampX - 13, lampY - lampH - 7, 26, 8);
+    hctx.fillRect(lampX - 13, lampY + lampH - 1, 26, 8);
+    hctx.strokeStyle = '#17110c';
+    hctx.lineWidth = 4;
+    hctx.beginPath();
+    hctx.arc(lampX, lampY - lampH - 8, 16, Math.PI, 0);
+    hctx.stroke();
+    hctx.strokeStyle = 'rgba(150,30,26,0.9)';
+    hctx.lineWidth = 2.4;
+    for (const tasselOff of [-6, 0, 6]) {
+      hctx.beginPath();
+      hctx.moveTo(lampX + tasselOff, lampY + lampH + 7);
+      hctx.lineTo(lampX + tasselOff + swayAmt * 0.35,
+        lampY + lampH + 30);
+      hctx.stroke();
     }
   }
-  // top bar
-  hctx.fillStyle = 'rgba(5,5,8,0.62)'; hctx.fillRect(0, 0, W, 86);
-  hctx.strokeStyle = 'rgba(120,96,64,0.35)'; hctx.lineWidth = 1;
-  hctx.beginPath(); hctx.moveTo(0, 86); hctx.lineTo(W, 86); hctx.stroke();
-  hctx.textAlign = 'left'; hctx.textBaseline = 'middle';
-  hctx.fillStyle = '#cbb98d'; hctx.font = 'bold 27px Georgia';
+
+  // top bar: title, level, stats, keys, blood
+  hctx.fillStyle = 'rgba(5,5,8,0.62)';
+  hctx.fillRect(0, 0, W, 86);
+  hctx.strokeStyle = 'rgba(120,96,64,0.35)';
+  hctx.lineWidth = 1;
+  hctx.beginPath();
+  hctx.moveTo(0, 86);
+  hctx.lineTo(W, 86);
+  hctx.stroke();
+  hctx.textAlign = 'left';
+  hctx.textBaseline = 'middle';
+  hctx.fillStyle = '#cbb98d';
+  hctx.font = 'bold 27px Georgia';
   hctx.fillText('Lanterndeep', 24, 30);
-  hctx.fillStyle = '#8d8a7c'; hctx.font = '16px Georgia';
-  hctx.fillText(`Level ${level + 1} · ${LEVELS[Math.min(level, 3)].name}`, 26, 62);
-  const stat = (x, label, value, color) => {
-    hctx.fillStyle = '#77705f'; hctx.font = '12px Verdana'; hctx.fillText(label, x, 24);
-    hctx.fillStyle = color; hctx.font = 'bold 27px Verdana'; hctx.fillText(value, x, 56);
+  hctx.fillStyle = '#8d8a7c';
+  hctx.font = '16px Georgia';
+  hctx.fillText(`Level ${level + 1} · ${LEVELS[Math.min(level, 3)].name}`,
+    26, 62);
+  const statBlock = (x, label, value, colour) => {
+    hctx.fillStyle = '#77705f';
+    hctx.font = '12px Verdana';
+    hctx.fillText(label, x, 24);
+    hctx.fillStyle = colour;
+    hctx.font = 'bold 27px Verdana';
+    hctx.fillText(value, x, 56);
   };
-  stat(320, 'TIME', fmtTime(elapsed), '#ffffff');
-  stat(462, now() < countFlashUntil ? 'SHE COUNTS' : 'STEPS', String(steps),
-    now() < countFlashUntil ? '#ff2e3e' : '#ffffff');
-  stat(566, 'PAR', String(parSteps), '#9aa48c');
-  stat(652, 'COINS', `¢ ${coinCount}/${coins.length}`, '#ffd34d');
-  hctx.fillStyle = '#77705f'; hctx.font = '12px Verdana';
+  const counting = now() < countFlashUntil;
+  statBlock(320, 'TIME', fmtTime(elapsed), '#ffffff');
+  statBlock(462, counting ? 'SHE COUNTS' : 'STEPS', String(steps),
+    counting ? '#ff2e3e' : '#ffffff');
+  statBlock(566, 'PAR', String(parSteps), '#9aa48c');
+  statBlock(652, 'COINS', `¢ ${coinCount}/${coins.length}`, '#ffd34d');
+  hctx.fillStyle = '#77705f';
+  hctx.font = '12px Verdana';
   hctx.fillText(`KEYS ${keysHeld}/${keys.length}`, 792, 24);
   for (let i = 0; i < keys.length; i++) {
-    // hand-drawn brass key: bow, stem, two teeth (emoji rendered as key+0)
-    const kx = 800 + i * 42, ky = 56;
+    const keyX = 800 + i * 42;
+    const keyY = 56;
     hctx.globalAlpha = i < keysHeld ? 1 : 0.22;
-    hctx.strokeStyle = '#ffd34d'; hctx.lineWidth = 4; hctx.lineCap = 'round';
-    hctx.beginPath(); hctx.arc(kx, ky, 8, 0, 7); hctx.stroke();
+    hctx.strokeStyle = '#ffd34d';
+    hctx.lineWidth = 4;
+    hctx.lineCap = 'round';
     hctx.beginPath();
-    hctx.moveTo(kx + 7, ky); hctx.lineTo(kx + 26, ky);
-    hctx.moveTo(kx + 19, ky); hctx.lineTo(kx + 19, ky + 8);
-    hctx.moveTo(kx + 26, ky); hctx.lineTo(kx + 26, ky + 10);
+    hctx.arc(keyX, keyY, 8, 0, 7);
+    hctx.stroke();
+    hctx.beginPath();
+    hctx.moveTo(keyX + 7, keyY);
+    hctx.lineTo(keyX + 26, keyY);
+    hctx.moveTo(keyX + 19, keyY);
+    hctx.lineTo(keyX + 19, keyY + 8);
+    hctx.moveTo(keyX + 26, keyY);
+    hctx.lineTo(keyX + 26, keyY + 10);
     hctx.stroke();
   }
   hctx.globalAlpha = 1;
-  // blood bar — drains in real time when she claws or catches you
-  hctx.fillStyle = '#77705f'; hctx.font = '12px Verdana';
+  hctx.fillStyle = '#77705f';
+  hctx.font = '12px Verdana';
   hctx.fillText(`HP ${Math.ceil(hp)}/100`, 986, 24);
-  for (let i = 0; i < 3; i++) { // hearts drop in sync with the blood bar
+  for (let i = 0; i < 3; i++) {
     hctx.globalAlpha = i < Math.ceil(hp / 34) ? 1 : 0.16;
-    hctx.font = '19px Georgia'; hctx.fillStyle = '#ff5d6c';
+    hctx.font = '19px Georgia';
+    hctx.fillStyle = '#ff5d6c';
     hctx.fillText('♥', 1078 + i * 27, 25);
   }
   hctx.globalAlpha = 1;
   hctx.fillStyle = 'rgba(52,14,20,0.95)';
-  roundRect(986, 38, 168, 18, 8); hctx.fill();
+  roundRect(986, 38, 168, 18, 8);
+  hctx.fill();
   const hpFrac = Math.max(0, hp / 100);
-  hctx.fillStyle = hpFrac < 0.3 ? '#ff2e3e' : hpFrac < 0.6 ? '#e8452e' : '#c81e2e';
-  if (hpFrac > 0.01) { roundRect(986, 38, 168 * hpFrac, 18, 8); hctx.fill(); }
-  hctx.strokeStyle = 'rgba(255,120,130,0.55)'; hctx.lineWidth = 1.5;
-  roundRect(986, 38, 168, 18, 8); hctx.stroke();
-  hctx.fillStyle = 'rgba(169,184,255,0.75)'; hctx.font = '14px Verdana'; hctx.textAlign = 'right';
+  hctx.fillStyle = hpFrac < 0.3 ? '#ff2e3e'
+    : hpFrac < 0.6 ? '#e8452e' : '#c81e2e';
+  if (hpFrac > 0.01) {
+    roundRect(986, 38, 168 * hpFrac, 18, 8);
+    hctx.fill();
+  }
+  hctx.strokeStyle = 'rgba(255,120,130,0.55)';
+  hctx.lineWidth = 1.5;
+  roundRect(986, 38, 168, 18, 8);
+  hctx.stroke();
+  hctx.fillStyle = 'rgba(169,184,255,0.75)';
+  hctx.font = '14px Verdana';
+  hctx.textAlign = 'right';
   hctx.fillText('V view', W - 24, 56);
   hctx.textAlign = 'left';
-  // crosshair
+
   if (state === 'play') {
-    hctx.strokeStyle = 'rgba(255,240,200,0.75)'; hctx.lineWidth = 2;
+    hctx.strokeStyle = 'rgba(255,240,200,0.75)';
+    hctx.lineWidth = 2;
     hctx.beginPath();
-    hctx.moveTo(W/2 - 9, H/2); hctx.lineTo(W/2 - 3, H/2);
-    hctx.moveTo(W/2 + 3, H/2); hctx.lineTo(W/2 + 9, H/2);
-    hctx.moveTo(W/2, H/2 - 9); hctx.lineTo(W/2, H/2 - 3);
-    hctx.moveTo(W/2, H/2 + 3); hctx.lineTo(W/2, H/2 + 9);
+    for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+      hctx.moveTo(midX + dx * 3, midY + dy * 3);
+      hctx.lineTo(midX + dx * 9, midY + dy * 9);
+    }
     hctx.stroke();
   }
-  // stamina bar, bottom-left: sprint drains it, exhaustion locks sprint
+
+  // stamina, bottom-left; the label is also her hearing warning
   if (state === 'play' || state === 'scare') {
-    const bx = 26, by = H - 52, bw = 250, bh = 16;
+    const barX = 26;
+    const barY = H - 52;
+    const barW = 250;
+    const barH = 16;
     hctx.fillStyle = 'rgba(6,8,20,0.78)';
-    roundRect(bx - 8, by - 26, bw + 16, bh + 36, 9); hctx.fill();
-    hctx.strokeStyle = 'rgba(90,110,200,0.5)'; hctx.lineWidth = 2;
-    roundRect(bx - 8, by - 26, bw + 16, bh + 36, 9); hctx.stroke();
-    const heard = runNoise > 1.8;
-    hctx.fillStyle = heard ? '#ff2e3e' : '#8d8a7c'; hctx.font = 'bold 12px Verdana';
-    hctx.fillText(lanternCovered ? 'LANTERN COVERED · F to uncover — hold still'
+    roundRect(barX - 8, barY - 26, barW + 16, barH + 36, 9);
+    hctx.fill();
+    hctx.strokeStyle = 'rgba(90,110,200,0.5)';
+    hctx.lineWidth = 2;
+    roundRect(barX - 8, barY - 26, barW + 16, barH + 36, 9);
+    hctx.stroke();
+    const heardRunning = runNoise > 1.8;
+    hctx.fillStyle = heardRunning ? '#ff2e3e' : '#8d8a7c';
+    hctx.font = 'bold 12px Verdana';
+    hctx.fillText(lanternCovered
+      ? 'LANTERN COVERED · F to uncover — hold still'
       : exhausted ? 'STAMINA — EXHAUSTED'
-      : heard ? 'SHE HEARS YOU RUNNING' : 'STAMINA · SHIFT sprint · F cover lantern', bx, by - 12);
+        : heardRunning ? 'SHE HEARS YOU RUNNING'
+          : 'STAMINA · SHIFT sprint · F cover lantern', barX, barY - 12);
     hctx.fillStyle = 'rgba(40,48,86,0.9)';
-    roundRect(bx, by, bw, bh, 7); hctx.fill();
-    const frac = stamina / 100;
-    hctx.fillStyle = exhausted ? '#c22e35' : frac < 0.3 ? '#c07a2e' : '#a8894a';
-    if (frac > 0.01) { roundRect(bx, by, bw * frac, bh, 7); hctx.fill(); }
+    roundRect(barX, barY, barW, barH, 7);
+    hctx.fill();
+    const stamFrac = stamina / 100;
+    hctx.fillStyle = exhausted ? '#c22e35'
+      : stamFrac < 0.3 ? '#c07a2e' : '#a8894a';
+    if (stamFrac > 0.01) {
+      roundRect(barX, barY, barW * stamFrac, barH, 7);
+      hctx.fill();
+    }
   }
   if (showMap) drawMinimap();
   if (message && now() < msgUntil && state !== 'title') {
-    hctx.font = 'bold 21px Georgia'; hctx.textAlign = 'center';
-    const w = hctx.measureText(message).width + 46;
+    hctx.font = 'bold 21px Georgia';
+    hctx.textAlign = 'center';
+    const msgW = hctx.measureText(message).width + 46;
     hctx.fillStyle = 'rgba(8,10,26,0.88)';
-    roundRect((W - w) / 2, H - 64, w, 44, 12); hctx.fill();
-    hctx.strokeStyle = 'rgba(140,60,40,0.8)'; hctx.lineWidth = 2;
-    roundRect((W - w) / 2, H - 64, w, 44, 12); hctx.stroke();
+    roundRect((W - msgW) / 2, H - 64, msgW, 44, 12);
+    hctx.fill();
+    hctx.strokeStyle = 'rgba(140,60,40,0.8)';
+    hctx.lineWidth = 2;
+    roundRect((W - msgW) / 2, H - 64, msgW, 44, 12);
+    hctx.stroke();
     hctx.fillStyle = '#ffe9a8';
-    hctx.fillText(message, W / 2, H - 41);
+    hctx.fillText(message, midX, H - 41);
     hctx.textAlign = 'left';
   }
-  if (state === 'title') overlay('🏮 Lanterndeep', [
-    'First person. Rain, stone, and something hunting you.',
-    'Find every brass key. Reach the glowing exit portal.',
-    'WASD walk · mouse look · SHIFT sprint · R restart',
-    'Your lantern slows it. Sprinting is loud — she hears you run.',
-    'F covers the lantern: she hunts where the light died. Do not walk.',
-    'Never follow funeral paper. Trails here are directions.',
-    'Empty red shoes walk in your light. Cover it and back away.',
-    'Paper effigies turn their heads unwatched. Stare and back away.',
-  ], 'Click or press SPACE to begin');
-  if (state === 'won') overlay('✨ You escaped!', [
-    `Time ${fmtTime(elapsed)}   ·   Steps ${steps} (par ${parSteps})   ·   Coins ${coinCount}/${coins.length}   ·   HP ${Math.ceil(hp)}`,
-    steps <= parSteps ? 'A flawless route — not one wasted turn.' : 'The Warden is still in there, waiting.',
-  ], 'Press SPACE for the next, deeper maze');
-  if (state === 'dead') overlay('🩸 It got you.', [
-    `The Warden dragged you under on level ${level + 1}.`,
-    `Keys ${keysHeld}/${keys.length}   ·   Coins ${coinCount}/${coins.length}   ·   Time ${fmtTime(elapsed)}`,
-  ], 'Press SPACE to try this maze again');
+  if (state === 'title') {
+    overlay('🏮 Lanterndeep', [
+      'First person. Rain, stone, and something hunting you.',
+      'Find every brass key. Reach the glowing exit portal.',
+      'WASD walk · mouse look · SHIFT sprint · R restart',
+      'Your lantern slows it. Sprinting is loud — she hears you run.',
+      'F covers the lantern: she hunts where the light died. Do not walk.',
+      'Never follow funeral paper. Trails here are directions.',
+      'Empty red shoes walk in your light. Cover it and back away.',
+      'Paper effigies turn their heads unwatched. Stare and back away.',
+    ], 'Click or press SPACE to begin');
+  }
+  if (state === 'won') {
+    overlay('✨ You escaped!', [
+      `Time ${fmtTime(elapsed)}   ·   Steps ${steps} (par ${parSteps})   ·   Coins ${coinCount}/${coins.length}   ·   HP ${Math.ceil(hp)}`,
+      steps <= parSteps
+        ? 'A flawless route — not one wasted turn.'
+        : 'The Warden is still in there, waiting.',
+    ], 'Press SPACE for the next, deeper maze');
+  }
+  if (state === 'dead') {
+    overlay('🩸 It got you.', [
+      `The Warden dragged you under on level ${level + 1}.`,
+      `Keys ${keysHeld}/${keys.length}   ·   Coins ${coinCount}/${coins.length}   ·   Time ${fmtTime(elapsed)}`,
+    ], 'Press SPACE to try this maze again');
+  }
   if (joy) {
-    hctx.strokeStyle = 'rgba(255,233,168,0.7)'; hctx.lineWidth = 3;
-    hctx.beginPath(); hctx.arc(joy.x, joy.y, 46, 0, 7); hctx.stroke();
+    hctx.strokeStyle = 'rgba(255,233,168,0.7)';
+    hctx.lineWidth = 3;
+    hctx.beginPath();
+    hctx.arc(joy.x, joy.y, 46, 0, 7);
+    hctx.stroke();
     hctx.fillStyle = 'rgba(255,207,92,0.85)';
     hctx.beginPath();
-    hctx.arc(joy.x + Math.max(-40, Math.min(40, joy.dx)), joy.y + Math.max(-40, Math.min(40, joy.dy)), 20, 0, 7);
+    hctx.arc(joy.x + Math.max(-40, Math.min(40, joy.dx)),
+      joy.y + Math.max(-40, Math.min(40, joy.dy)), 20, 0, 7);
     hctx.fill();
   }
 }
 // Hidden by default (user request); M toggles it on.
 function drawMinimap() {
-  const mw = 230, mh = Math.round(mw * maze.rows / maze.cols);
-  const x0 = W - mw - 26, y0 = 108;
+  const mapW = 230;
+  const mapH = Math.round(mapW * maze.rows / maze.cols);
+  const originX = W - mapW - 26;
+  const originY = 108;
   hctx.fillStyle = 'rgba(6,8,20,0.90)';
-  roundRect(x0 - 10, y0 - 30, mw + 20, mh + 42, 10); hctx.fill();
-  hctx.strokeStyle = '#33407e'; hctx.lineWidth = 2;
-  roundRect(x0 - 10, y0 - 30, mw + 20, mh + 42, 10); hctx.stroke();
-  hctx.fillStyle = '#8d8a7c'; hctx.font = 'bold 13px Verdana';
-  const pct = Math.round((explored.size / (maze.cols * maze.rows)) * 100);
-  hctx.fillText(`MAP ${pct}% explored`, x0, y0 - 14);
-  const cw = mw / maze.cols, ch = mh / maze.rows;
-  for (const c of maze.cells) {
-    if (!explored.has(`${c.x},${c.y}`)) continue;
+  roundRect(originX - 10, originY - 30, mapW + 20, mapH + 42, 10);
+  hctx.fill();
+  hctx.strokeStyle = '#33407e';
+  hctx.lineWidth = 2;
+  roundRect(originX - 10, originY - 30, mapW + 20, mapH + 42, 10);
+  hctx.stroke();
+  hctx.fillStyle = '#8d8a7c';
+  hctx.font = 'bold 13px Verdana';
+  const exploredPct = Math.round(
+    (explored.size / (maze.cols * maze.rows)) * 100);
+  hctx.fillText(`MAP ${exploredPct}% explored`, originX, originY - 14);
+  const cellW = mapW / maze.cols;
+  const cellH = mapH / maze.rows;
+  for (const cell of maze.cells) {
+    if (!explored.has(`${cell.x},${cell.y}`)) continue;
+    const px = originX + cell.x * cellW;
+    const py = originY + cell.y * cellH;
     hctx.fillStyle = '#2c3a7d';
-    hctx.fillRect(x0 + c.x * cw, y0 + c.y * ch, cw, ch);
-    hctx.strokeStyle = '#93a7ff'; hctx.lineWidth = 1;
+    hctx.fillRect(px, py, cellW, cellH);
+    hctx.strokeStyle = '#93a7ff';
+    hctx.lineWidth = 1;
     hctx.beginPath();
-    if (c.walls[0]) { hctx.moveTo(x0 + c.x * cw, y0 + c.y * ch); hctx.lineTo(x0 + (c.x + 1) * cw, y0 + c.y * ch); }
-    if (c.walls[3]) { hctx.moveTo(x0 + c.x * cw, y0 + c.y * ch); hctx.lineTo(x0 + c.x * cw, y0 + (c.y + 1) * ch); }
+    if (cell.walls[0]) {
+      hctx.moveTo(px, py);
+      hctx.lineTo(px + cellW, py);
+    }
+    if (cell.walls[3]) {
+      hctx.moveTo(px, py);
+      hctx.lineTo(px, py + cellH);
+    }
     hctx.stroke();
   }
-  hctx.fillStyle = '#c8a75a';
-  hctx.beginPath(); hctx.arc(x0 + (exit.x + 0.5) * cw, y0 + (exit.y + 0.5) * ch, 4.5, 0, 7); hctx.fill();
-  for (const k of keys) if (!k.taken && explored.has(`${k.x},${k.y}`)) {
-    hctx.fillStyle = '#ffd34d';
-    hctx.beginPath(); hctx.arc(x0 + (k.x + 0.5) * cw, y0 + (k.y + 0.5) * ch, 3.6, 0, 7); hctx.fill();
+  const dot = (cellX, cellY, radius, colour) => {
+    hctx.fillStyle = colour;
+    hctx.beginPath();
+    hctx.arc(originX + (cellX + 0.5) * cellW,
+      originY + (cellY + 0.5) * cellH, radius, 0, 7);
+    hctx.fill();
+  };
+  dot(exit.x, exit.y, 4.5, '#c8a75a');
+  for (const keyItem of keys) {
+    if (!keyItem.taken && explored.has(`${keyItem.x},${keyItem.y}`)) {
+      dot(keyItem.x, keyItem.y, 3.6, '#ffd34d');
+    }
   }
-  hctx.fillStyle = '#ffffff'; hctx.strokeStyle = '#ffcf5c'; hctx.lineWidth = 2;
-  hctx.beginPath(); hctx.arc(x0 + player.x * cw, y0 + player.y * ch, 5, 0, 7); hctx.fill(); hctx.stroke();
+  hctx.fillStyle = '#ffffff';
+  hctx.strokeStyle = '#ffcf5c';
+  hctx.lineWidth = 2;
+  hctx.beginPath();
+  hctx.arc(originX + player.x * cellW, originY + player.y * cellH,
+    5, 0, 7);
+  hctx.fill();
+  hctx.stroke();
 }
 function overlay(title, lines, foot) {
-  hctx.fillStyle = 'rgba(2,3,10,0.66)'; hctx.fillRect(0, 0, W, H);
+  hctx.fillStyle = 'rgba(2,3,10,0.66)';
+  hctx.fillRect(0, 0, W, H);
   hctx.textAlign = 'center';
-  // self-play: seven warning lines outgrew the old fixed layout and
-  // the start prompt printed through them. Space by line count.
-  const many = lines.length > 5;
-  const gap = many ? 34 : 40;
-  const firstY = H / 2 - (many ? 86 : 52);
-  hctx.fillStyle = '#ffe9a8'; hctx.font = 'bold 66px Georgia';
-  hctx.fillText(title, W / 2, firstY - 76);
-  hctx.fillStyle = '#dbe4ff'; hctx.font = `${many ? 22 : 24}px Georgia`;
-  lines.forEach((l, i) => hctx.fillText(l, W / 2, firstY + i * gap));
-  hctx.fillStyle = '#c8a75a'; hctx.font = 'bold 26px Verdana';
-  hctx.fillText(foot, W / 2, firstY + lines.length * gap + 34);
+  const crowded = lines.length > 5;
+  const lineGap = crowded ? 34 : 40;
+  const firstLineY = H / 2 - (crowded ? 86 : 52);
+  hctx.fillStyle = '#ffe9a8';
+  hctx.font = 'bold 66px Georgia';
+  hctx.fillText(title, W / 2, firstLineY - 76);
+  hctx.fillStyle = '#dbe4ff';
+  hctx.font = `${crowded ? 22 : 24}px Georgia`;
+  lines.forEach((line, idx) =>
+    hctx.fillText(line, W / 2, firstLineY + idx * lineGap));
+  hctx.fillStyle = '#c8a75a';
+  hctx.font = 'bold 26px Verdana';
+  hctx.fillText(foot, W / 2, firstLineY + lines.length * lineGap + 34);
   hctx.textAlign = 'left';
 }
-
-// ---------- boot + screenshot poses (real state, posed deterministically) ----------
-// Is the straight line between two points free of walls? (sampled)
 function clearRay(x1, y1, x2, y2) {
   const stepsN = Math.ceil(Math.hypot(x2 - x1, y2 - y1) / 0.04);
   for (let i = 1; i < stepsN; i++) {
